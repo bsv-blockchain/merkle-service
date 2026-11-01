@@ -47,8 +47,14 @@ const addServeMaxAttempts = 5
 // the row), is not late, and drops the mark (see the interface). When
 // maxCallbacksPerTxID > 0, exceeding the cap returns
 // store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to HTTP 429.
-// expires_at is never touched here: INSERT ... ON CONFLICT DO NOTHING leaves
-// the post-mine TTL of an existing row alone.
+//
+// TTL: a URL already on the row watching again re-arms it — expires_at is
+// cleared, so the post-mine TTL no longer applies and the tx is watched until
+// its next mine. That is how a subscriber follows its tx after a reorg: the
+// re-mine can land well after the post-mine TTL (mainnet 973522, 2026-10-31),
+// and the Aerospike store re-arms the same way. Every other write leaves the
+// TTL alone: a late registration served from the mark keeps it, as on
+// Aerospike, and so does a new URL on a mined row.
 //
 // serveLate (a Kafka publish) never runs inside a transaction: holding the
 // parent-row lock — on SQLite the global write lock — across a slow publish
@@ -118,18 +124,36 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Create the row, or re-arm it when this URL is already on it (see TTL on
+	// AddServingLate) — never after a serve: a URL found stored then was put
+	// there by a concurrent identical /watch while this call served the mark,
+	// and the late registration keeps the post-mine TTL.
+	//
+	// On Postgres the DO UPDATE locks an existing row whether or not its WHERE
+	// lets it change anything, and the lock is held to commit. That
+	// serializes the whole Add with the sweeper, which locks the expired rows
+	// it is about to delete (sweepTableBatch): a sweep that selected this row
+	// first makes the insert wait, and once the row is gone it is inserted
+	// afresh — no URL is stored under a parent the sweep then deletes.
+	rearm := 0
+	if served == nil {
+		rearm = 1
+	}
 	insertReg := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"INSERT INTO registrations (txid) VALUES (%s)%s",
-		s.d.placeholder(1), s.d.onConflictDoNothing,
+		"INSERT INTO registrations (txid) VALUES (%s) ON CONFLICT (txid) DO UPDATE SET expires_at = NULL "+
+			"WHERE %s = 1 AND registrations.expires_at IS NOT NULL AND EXISTS "+
+			"(SELECT 1 FROM registration_urls u WHERE u.txid = registrations.txid AND u.callback_url = %s)",
+		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 	)
-	if _, err := tx.ExecContext(ctx, insertReg, txid); err != nil {
+	if _, err := tx.ExecContext(ctx, insertReg, txid, rearm, callbackURL); err != nil {
 		return false, nil, false, fmt.Errorf("insert registration: %w", err)
 	}
 
-	// The parent-row lock (Postgres) is only needed for the cap's count +
-	// insert and, when this call can serve, against the subtree worker's mark
-	// write (see the concurrency note on AddServingLate); with neither, Add
-	// takes no lock, as before late registration recovery. Without it, an
+	// The explicit parent-row lock (Postgres) is only needed for the cap's
+	// count + insert and, when this call can serve, against the subtree
+	// worker's mark write (see the concurrency note on AddServingLate). An
+	// existing row is already locked by the upsert above; the FOR UPDATE
+	// below matters for a row this transaction just created. Without it, an
 	// insert that straddles a worker's mark write and post-mark re-read is
 	// not folded by the worker either; with serving off it then needs
 	// /reprocess, as before.
