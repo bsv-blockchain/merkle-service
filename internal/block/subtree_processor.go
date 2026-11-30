@@ -41,8 +41,12 @@ type SubtreeResult struct {
 	CallbackTokens map[string]string
 	// SubtreeHash is the hash of the processed subtree.
 	SubtreeHash string
-	// StumpData is the serialized STUMP binary (BRC-0074 format).
-	StumpData []byte
+	// Stumps maps callbackURL → the serialized STUMP (BRC-0074 binary) built
+	// from that URL's txids only. One STUMP per callback URL, never a shared
+	// one: a subscriber's STUMP must not grow with other subscribers' load or
+	// disclose which txids they watch (issue #282). Every key of
+	// CallbackGroups has an entry here.
+	Stumps map[string][]byte
 }
 
 // ProcessBlockSubtree processes a single subtree within a block: retrieves the
@@ -215,30 +219,49 @@ func ProcessBlockSubtree(
 		internalNodes[i] = mts[i][:]
 	}
 
-	// 6.6: Map registered txids to their leaf indices in the subtree.
-	registeredIndices := make(map[int]string)
-	for txid := range registrations {
-		if idx, ok := txidToIndex[txid]; ok {
-			registeredIndices[idx] = txid
+	// 6.6: Group txids by callback URL first. One STUMP is built per URL from
+	// that URL's txids only (spec: "STUMP built for multiple registered
+	// txids"). Building a single STUMP from every registration and delivering
+	// it to every URL made a subscriber's STUMP grow with the whole service's
+	// load and disclosed other subscribers' watched txids (issue #282). The
+	// expensive part — the merkle tree above — stays shared; only Build and
+	// Encode run per URL, each proportional to that URL's txids × tree height.
+	callbackGroups := stump.GroupByCallback(registrationsByTxID)
+
+	// 6.7: Build and encode one STUMP per callback URL.
+	stumps := make(map[string][]byte, len(callbackGroups))
+	for callbackURL, urlTxids := range callbackGroups {
+		registeredIndices := make(map[int]string, len(urlTxids))
+		for _, txid := range urlTxids {
+			if idx, ok := txidToIndex[txid]; ok {
+				registeredIndices[idx] = txid
+			}
+		}
+		buildStart := time.Now()
+		s := stump.Build(blockHeight, leaves, internalNodes, registeredIndices)
+		if s == nil {
+			metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), 0, true)
+			continue
+		}
+		metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), int(s.TreeHeight), false)
+
+		// 6.8: Encode STUMP to BRC-0074 binary.
+		encodeStart := time.Now()
+		stumpData := s.Encode()
+		metrics.ObserveBumpEncode(time.Since(encodeStart), len(stumpData))
+		stumps[callbackURL] = stumpData
+	}
+	// Keep CallbackGroups and Stumps in step: a URL that produced no STUMP
+	// (only possible if none of its txids mapped to a leaf, which the lookup
+	// above rules out) must not be published to.
+	for callbackURL := range callbackGroups {
+		if _, ok := stumps[callbackURL]; !ok {
+			delete(callbackGroups, callbackURL)
 		}
 	}
-
-	// 6.7: Build STUMP.
-	buildStart := time.Now()
-	s := stump.Build(blockHeight, leaves, internalNodes, registeredIndices)
-	if s == nil {
-		metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), 0, true)
+	if len(stumps) == 0 {
 		return nil, nil
 	}
-	metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), int(s.TreeHeight), false)
-
-	// 6.8: Encode STUMP to BRC-0074 binary.
-	encodeStart := time.Now()
-	stumpData := s.Encode()
-	metrics.ObserveBumpEncode(time.Since(encodeStart), len(stumpData))
-
-	// 6.9: Group txids by callback URL.
-	callbackGroups := stump.GroupByCallback(registrationsByTxID)
 
 	// 6.11: Batch update registration TTLs (skip if postMineTTLSec is 0).
 	if postMineTTLSec > 0 {
@@ -280,7 +303,7 @@ func ProcessBlockSubtree(
 		CallbackGroups: callbackGroups,
 		CallbackTokens: urlTokens,
 		SubtreeHash:    subtreeHash,
-		StumpData:      stumpData,
+		Stumps:         stumps,
 	}, nil
 }
 

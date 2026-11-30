@@ -279,9 +279,10 @@ func TestPublishSubtreeCallbacks_StumpStoreFailureReturnsError(t *testing.T) {
 		BlockHeight:  10,
 		SubtreeIndex: 0,
 	}
+	const urlA = "http://cb.example.test/a"
 	res := &SubtreeResult{
-		StumpData:      []byte{0x01, 0x02},
-		CallbackGroups: map[string][]string{"http://cb.example.test/a": {"tx1"}},
+		Stumps:         map[string][]byte{urlA: {0x01, 0x02}},
+		CallbackGroups: map[string][]string{urlA: {"tx1"}},
 	}
 
 	err := s.publishSubtreeCallbacks(context.Background(), wm, res)
@@ -307,7 +308,10 @@ func TestPublishSubtreeCallbacks_KafkaPublishFailureReturnsError(t *testing.T) {
 
 	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-2", BlockHeight: 10}
 	res := &SubtreeResult{
-		StumpData: []byte{0x01},
+		Stumps: map[string][]byte{
+			"http://cb.example.test/a": {0x01},
+			"http://cb.example.test/b": {0x02},
+		},
 		CallbackGroups: map[string][]string{
 			"http://cb.example.test/a": {"tx1"},
 			"http://cb.example.test/b": {"tx2"},
@@ -333,7 +337,10 @@ func TestPublishSubtreeCallbacks_HappyPathReturnsNil(t *testing.T) {
 
 	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-3", BlockHeight: 10}
 	res := &SubtreeResult{
-		StumpData: []byte{0x01},
+		Stumps: map[string][]byte{
+			"http://cb.example.test/a": {0x01},
+			"http://cb.example.test/b": {0x02},
+		},
 		CallbackGroups: map[string][]string{
 			"http://cb.example.test/a": {"tx1"},
 			"http://cb.example.test/b": {"tx2"},

@@ -109,7 +109,7 @@ Built to interoperate with [Teranode](https://github.com/bsv-blockchain/teranode
 ### Terminology
 
 - **BUMP** — [Bitcoin Unified Merkle Path](https://github.com/bitcoin-sv/BRCs/blob/master/transactions/0074.md) for a transaction within a full block.
-- **STUMP** — Subtree Unified Merkle Path. Same wire format as BUMP, but scoped to a single subtree. The service emits one STUMP per subtree (not per transaction), letting downstream consumers reconstruct the BUMP.
+- **STUMP** — Subtree Unified Merkle Path. Same wire format as BUMP, but scoped to a single subtree. The service emits one STUMP per subtree per callback URL (not per transaction), covering only that subscriber's transactions, letting downstream consumers reconstruct the BUMP.
 
 <br/>
 
@@ -119,7 +119,7 @@ Built to interoperate with [Teranode](https://github.com/bsv-blockchain/teranode
   Streams `SEEN_ON_NETWORK`, `MINED`, and `IMMUTABLE` callbacks to subscribers as transactions move through the BSV lifecycle.
 
 - **STUMP-Based Compound Proofs**
-  Emits one STUMP per subtree rather than per transaction, allowing downstream consumers to reconstruct full BUMPs efficiently.
+  Emits one STUMP per subtree per subscriber rather than per transaction, allowing downstream consumers to reconstruct full BUMPs efficiently.
 
 - **Horizontally Scalable Pipeline**
   Stages connected by Kafka topics, each independently scalable to subtree- and partition-count limits — validated past 92k txids/sec.
