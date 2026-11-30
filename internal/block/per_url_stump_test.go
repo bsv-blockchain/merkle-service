@@ -3,8 +3,11 @@ package block
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -197,6 +200,54 @@ func TestPublishSubtreeCallbacks_MissingStumpForURLIsAnError(t *testing.T) {
 	}
 	if err := s.publishSubtreeCallbacks(context.Background(), wm, res); err == nil {
 		t.Fatal("expected an error when a callback URL has no STUMP")
+	}
+	if n := cbMock.sentCount(); n != 0 {
+		t.Errorf("published %d messages, want 0", n)
+	}
+}
+
+// failSecondPutStore is a store.StumpStore whose second Put fails, so a
+// two-URL publish sees one blob land and the other not.
+type failSecondPutStore struct {
+	mu   sync.Mutex
+	puts int
+}
+
+func (s *failSecondPutStore) Put([]byte, uint64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.puts++
+	if s.puts == 2 {
+		return "", errSecondPut
+	}
+	return fmt.Sprintf("ref-%d", s.puts), nil
+}
+
+func (s *failSecondPutStore) Get(string) ([]byte, error) { return nil, errors.New("not implemented") }
+func (s *failSecondPutStore) Delete(string) error        { return nil }
+
+var errSecondPut = errors.New("blob store: second put failed")
+
+// TestPublishSubtreeCallbacks_PartialBlobWriteFailurePublishesNothing: every
+// URL's blob must land before any message goes out, so one failed write
+// publishes nothing and surfaces the error for the re-drive.
+func TestPublishSubtreeCallbacks_PartialBlobWriteFailurePublishesNothing(t *testing.T) {
+	cbMock := &callbackFailingProducer{}
+	s := &SubtreeWorkerService{stumpStore: &failSecondPutStore{}}
+	s.InitBase("subtree-worker-test")
+	s.Logger = testLogger()
+	s.callbackProducer = kafka.NewTestProducer(cbMock, "callback-test", s.Logger)
+
+	const urlA = "http://cb.example.test/a"
+	const urlB = "http://cb.example.test/b"
+	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-282", BlockHeight: 10, SubtreeIndex: 2}
+	res := &SubtreeResult{
+		Stumps:         map[string][]byte{urlA: {0x01}, urlB: {0x02}},
+		CallbackGroups: map[string][]string{urlA: {"tx1"}, urlB: {"tx2"}},
+	}
+	err := s.publishSubtreeCallbacks(context.Background(), wm, res)
+	if !errors.Is(err, errSecondPut) {
+		t.Fatalf("publishSubtreeCallbacks error = %v, want the blob write failure", err)
 	}
 	if n := cbMock.sentCount(); n != 0 {
 		t.Errorf("published %d messages, want 0", n)
