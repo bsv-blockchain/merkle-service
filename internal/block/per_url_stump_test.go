@@ -64,26 +64,27 @@ func TestProcessBlockSubtree_OneStumpPerCallbackURL(t *testing.T) {
 		t.Fatalf("ParseRawTxids: %v", err)
 	}
 	subtreeHash := contentAddressOf(t, rawBytes)
-	const urlA = "https://arcade-a.example/cb"
-	const urlB = "https://arcade-b.example/cb"
+	// Same subscriber URLs as late_registration_test.go (package-level consts).
+	const urlA, urlB = lateURLA, lateURLB
+	const tokA, tokB = "tok-a", "tok-b"
 	// A watches leaves 0, 1 and 3; B watches 2 and 3 (3 is shared).
 	regStore := &reprocessRegStore{byTxID: map[string][]store.CallbackEntry{
-		txids[0]: {{URL: urlA, Token: "tok-a"}},
-		txids[1]: {{URL: urlA, Token: "tok-a"}},
-		txids[2]: {{URL: urlB, Token: "tok-b"}},
-		txids[3]: {{URL: urlA, Token: "tok-a"}, {URL: urlB, Token: "tok-b"}},
+		txids[0]: {{URL: urlA, Token: tokA}},
+		txids[1]: {{URL: urlA, Token: tokA}},
+		txids[2]: {{URL: urlB, Token: tokB}},
+		txids[3]: {{URL: urlA, Token: tokA}, {URL: urlB, Token: tokB}},
 	}}
 	subtreeStore := store.NewSubtreeStore(store.NewMemoryBlobStore(), 1, testLogger())
 
 	const height = uint64(42)
 	result, err := ProcessBlockSubtree(
 		context.Background(),
-		subtreeHash, height, "blk-282", server.URL,
+		subtreeHash, height, "blk-282", 0, server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		"", "", // live path: no URL filter
 		nil,
 		testLogger(),

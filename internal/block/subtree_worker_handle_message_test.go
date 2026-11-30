@@ -193,6 +193,11 @@ func (s *staticRegStore) BatchGet(txids []string) (map[string][]store.CallbackEn
 }
 func (s *staticRegStore) UpdateTTL(txid string, ttl time.Duration) error         { return nil }
 func (s *staticRegStore) BatchUpdateTTL(txids []string, ttl time.Duration) error { return nil }
+func (s *staticRegStore) AddServingLate(string, string, string, func(store.MinedMark) error) (bool, error) {
+	return false, nil
+}
+
+func (s *staticRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error { return nil }
 
 // rawSubtreeServer serves a raw 32-byte-hash subtree payload at any path. The
 // merkle-service pulls subtree binary from DataHub when its blob store doesn't

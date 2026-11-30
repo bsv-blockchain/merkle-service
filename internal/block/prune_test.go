@@ -42,12 +42,12 @@ func TestProcessBlockSubtree_SchedulesPruneForPreStoredBlob(t *testing.T) {
 	// (the URL is unroutable to prove it).
 	_, err := ProcessBlockSubtree(
 		context.Background(),
-		"st-hit", 10, "blk-prune", "http://unroutable.invalid",
+		"st-hit", 10, "blk-prune", 0, "http://unroutable.invalid",
 		datahub.NewClient(1, 0, testLogger()),
 		subtreeStore,
 		&reprocessRegStore{},
 		nil, nil,
-		0,
+		0, false,
 		"", "",
 		nil,
 		testLogger(),

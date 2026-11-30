@@ -3,11 +3,14 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -339,4 +342,162 @@ func TestPostgres_AccumulatorReadAndDelete(t *testing.T) {
 	if got2 != nil {
 		t.Fatalf("second ReadAndDelete should be nil, got %v", got2)
 	}
+}
+
+// TestPostgres_MinedMark runs the late-registration SQL on Postgres: the
+// chunked set-wise mark write with its $N::type casts, the mark read under
+// FOR UPDATE racing a mark write and the per-txid cap, and a re-watch by a
+// URL already on the row.
+func TestPostgres_MinedMark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping PostgreSQL e2e in short mode")
+	}
+	ctx := context.Background()
+	cfg := newSQLConfig(t, startPostgres(ctx, t))
+	cfg.Registry.MaxCallbacksPerTxID = 3
+	registry, err := store.NewFromConfig(ctx, cfg, nil)
+	if err != nil {
+		t.Fatalf("NewFromConfig: %v", err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	r := registry.Registration
+
+	t.Run("chunked mark write and re-watch", func(t *testing.T) {
+		const n = 1000 // more rows than one mark statement's chunk
+		marks := make(map[string]store.MinedMark, n+1)
+		for i := 0; i < n; i++ {
+			txid := fmt.Sprintf("mk%062d", i)
+			if err := r.Add(txid, "http://cb-one", ""); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			marks[txid] = store.MinedMark{
+				BlockHash:    fmt.Sprintf("%064x", i),
+				BlockHeight:  uint64(900000 + i),
+				SubtreeIndex: i % 7,
+				Path:         []byte{byte(i), byte(i >> 8), 0xff},
+			}
+		}
+		unknown := fmt.Sprintf("uk%062d", 0)
+		marks[unknown] = store.MinedMark{BlockHash: "x", Path: []byte{1}}
+		if err := r.BatchMarkMined(marks, 30*time.Minute); err != nil {
+			t.Fatalf("BatchMarkMined: %v", err)
+		}
+		for txid, want := range marks {
+			if txid == unknown {
+				continue
+			}
+			var got store.MinedMark
+			mined, err := r.AddServingLate(txid, "http://cb-two", "tok", func(m store.MinedMark) error { got = m; return nil })
+			if err != nil || !mined {
+				t.Fatalf("%s new URL: mined %v, err %v; want true, nil", txid, mined, err)
+			}
+			if got.BlockHash != want.BlockHash || got.BlockHeight != want.BlockHeight ||
+				got.SubtreeIndex != want.SubtreeIndex || !bytes.Equal(got.Path, want.Path) {
+				t.Fatalf("%s mark = %+v, want %+v", txid, got, want)
+			}
+			if mined, err := r.AddServingLate(txid, "http://cb-one", "tok", nil); err != nil || mined {
+				t.Fatalf("%s same URL again: mined %v, err %v; want false, nil", txid, mined, err)
+			}
+			if mined, err := r.AddServingLate(txid, "http://cb-three", "", nil); err != nil || mined {
+				t.Fatalf("%s new URL after the re-watch: mined %v, err %v; want false (mark dropped), nil", txid, mined, err)
+			}
+		}
+		if entries, err := r.Get(unknown); err != nil || len(entries) != 0 {
+			t.Fatalf("unknown txid: %v, %v; BatchMarkMined must not create rows", entries, err)
+		}
+	})
+
+	t.Run("failed serve stores nothing", func(t *testing.T) {
+		txid := fmt.Sprintf("fs%062d", 0)
+		if err := r.Add(txid, "http://cb-one", ""); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if err := r.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "b", Path: []byte{1}}}, time.Hour); err != nil {
+			t.Fatalf("BatchMarkMined: %v", err)
+		}
+		errPublish := errors.New("kafka unavailable")
+		if _, err := r.AddServingLate(txid, "http://cb-late", "", func(store.MinedMark) error { return errPublish }); !errors.Is(err, errPublish) {
+			t.Fatalf("failed serve: err %v; want the serve error", err)
+		}
+		if entries, err := r.Get(txid); err != nil || len(entries) != 1 {
+			t.Fatalf("Get after a failed serve = %+v, %v; want only cb-one", entries, err)
+		}
+		if late, err := r.AddServingLate(txid, "http://cb-late", "", func(store.MinedMark) error { return nil }); err != nil || !late {
+			t.Fatalf("retry: late %v, err %v; want true, nil", late, err)
+		}
+	})
+
+	t.Run("mark write races a late watch", func(t *testing.T) {
+		// Either the late /watch reads the mark, or the block path's re-read
+		// after its mark write sees the new URL. Losing both is the bug the
+		// row lock prevents.
+		for i := 0; i < 300; i++ {
+			txid := fmt.Sprintf("rc%062d", i)
+			if err := r.Add(txid, "http://cb-one", ""); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			var (
+				wg               sync.WaitGroup
+				reread           []store.CallbackEntry
+				lateMined        bool
+				markErr, readErr error
+				lateErr          error
+			)
+			start := make(chan struct{})
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				if markErr = r.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "b", Path: []byte{1}}}, time.Hour); markErr == nil {
+					reread, readErr = r.Get(txid)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				lateMined, lateErr = r.AddServingLate(txid, "http://cb-late", "", nil)
+			}()
+			close(start)
+			wg.Wait()
+			if markErr != nil || readErr != nil || lateErr != nil {
+				t.Fatalf("errors: mark %v, re-read %v, late %v", markErr, readErr, lateErr)
+			}
+			seen := false
+			for _, e := range reread {
+				seen = seen || e.URL == "http://cb-late"
+			}
+			if !lateMined && !seen {
+				t.Fatalf("%s: the late URL was neither served from the mark nor seen by the re-read", txid)
+			}
+		}
+	})
+
+	t.Run("cap holds under concurrent adds", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			txid := fmt.Sprintf("cp%062d", i)
+			var wg sync.WaitGroup
+			errs := make([]error, 10)
+			for j := range errs {
+				wg.Add(1)
+				go func(j int) {
+					defer wg.Done()
+					_, errs[j] = r.AddServingLate(txid, fmt.Sprintf("http://cb-%d", j), "", nil)
+				}(j)
+			}
+			wg.Wait()
+			ok := 0
+			for _, err := range errs {
+				switch {
+				case err == nil:
+					ok++
+				case !errors.Is(err, store.ErrMaxCallbacksPerTxIDExceeded):
+					t.Fatalf("Add: %v", err)
+				}
+			}
+			entries, err := r.Get(txid)
+			if err != nil || ok != 3 || len(entries) != 3 {
+				t.Fatalf("%s: %d adds succeeded, %d URLs stored (err %v); want 3 and 3", txid, ok, len(entries), err)
+			}
+		}
+	})
 }

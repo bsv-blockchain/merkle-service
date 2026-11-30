@@ -485,6 +485,23 @@ block:
   # Env: BLOCK_EMIT_EXPECTED_STUMP_SET
   emitExpectedStumpSet: true
 
+  # Late registration recovery. A /watch that arrives after its txid's block
+  # was processed used to receive nothing (registrations are resolved per
+  # subtree at processing time), leaving the subscriber to /reprocess the whole
+  # block. With this on, the subtree worker stamps each registered txid's
+  # record with a mined mark (block hash, height, subtree index, single-tx
+  # STUMP) in the same batched write that sets postMineTTLSec — no extra round
+  # trip, about 1 KB per registered txid for the TTL's lifetime — re-reads the
+  # marked txids once to catch registrations that landed mid-processing, and
+  # /watch serves a late registration from the mark with one STUMP (inline)
+  # and one BLOCK_PROCESSED to the registering URL only. Needs postMineTTLSec
+  # > 0 (the mark lives on the record). Off by default: enable only once every
+  # callback-delivery replica runs a version that understands stumpInline and
+  # txidSetHash (an older one would POST a STUMP without proof bytes). The
+  # all-in-one binary upgrades atomically and can enable it at once.
+  # Env: BLOCK_LATE_REGISTRATION_RECOVERY
+  lateRegistrationRecovery: false
+
 # ---------------------------------------------------------------------------
 # Callback Delivery
 # ---------------------------------------------------------------------------

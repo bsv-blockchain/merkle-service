@@ -66,6 +66,41 @@ type Server struct {
 	// reprocessSem caps concurrent in-flight POST /reprocess requests. nil when
 	// api.maxInflightReprocess <= 0 (cap disabled). Built in Init.
 	reprocessSem chan struct{}
+	// callbackProducer publishes to the callback topic for late registration
+	// recovery (a /watch whose txid is already mined is served with a STUMP
+	// and a BLOCK_PROCESSED). nil disables the serving half; the block path's
+	// stamping is governed by BlockConfig.LateRegistrationRecovery.
+	callbackProducer lateregPublisher
+	// lateRegistrationEnabled mirrors BlockConfig.LateRegistrationRecovery for
+	// the api-server, which only holds APIConfig.
+	lateRegistrationEnabled bool
+}
+
+// lateregPublisher is the kafka.Producer surface late registration recovery
+// needs; an interface so tests can capture the published entries.
+type lateregPublisher interface {
+	PublishBatch(ctx context.Context, entries []kafka.BatchEntry) error
+}
+
+// LateRegistrationDeps wires late registration recovery into /watch. Pass
+// nil, or a nil CallbackProducer, to leave /watch serving nothing for mined
+// txids (the pre-recovery behavior).
+type LateRegistrationDeps struct {
+	CallbackProducer *kafka.Producer
+	// Enabled should be BlockConfig.LateRegistrationRecoveryEnabled().
+	Enabled bool
+}
+
+// SetLateRegistrationDeps wires the callback producer and switch for late
+// registration recovery. Safe to call before or after Init.
+func (s *Server) SetLateRegistrationDeps(deps *LateRegistrationDeps) {
+	if deps == nil {
+		return
+	}
+	if deps.CallbackProducer != nil {
+		s.callbackProducer = deps.CallbackProducer
+	}
+	s.lateRegistrationEnabled = deps.Enabled
 }
 
 // reprocessBlockProducer is the minimal kafka.Producer surface the /reprocess

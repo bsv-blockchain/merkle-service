@@ -21,7 +21,26 @@ import (
 type fakeRegStore struct {
 	addErr error
 	added  []struct{ txid, url, token string }
+	// mark/mined stand in for a record the block path has already stamped:
+	// AddServingLate treats the call as a late registration and serves it
+	// before storing, like the real stores.
+	mark  store.MinedMark
+	mined bool
 }
+
+func (f *fakeRegStore) AddServingLate(txid, url, token string, serveLate func(store.MinedMark) error) (bool, error) {
+	if f.addErr != nil {
+		return false, f.addErr
+	}
+	if f.mined && serveLate != nil {
+		if err := serveLate(f.mark); err != nil {
+			return false, err
+		}
+	}
+	return f.mined, f.Add(txid, url, token)
+}
+
+func (f *fakeRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error { return nil }
 
 func (f *fakeRegStore) Add(txid, url, token string) error {
 	if f.addErr != nil {

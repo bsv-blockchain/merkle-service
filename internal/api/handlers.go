@@ -15,6 +15,7 @@ import (
 
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/ssrfguard"
@@ -141,10 +142,40 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Store registration
+	// Store registration. Late registration recovery: if the block path has
+	// already stamped this txid's mined mark and this call adds the URL, the
+	// block path never built a STUMP for this URL and never will, leaving the
+	// subscriber to /reprocess the whole block. Serve it from the mark
+	// instead — one STUMP (the txid's own path, inline) and one
+	// BLOCK_PROCESSED naming that subtree, to this URL only. The store calls
+	// serveLate before it writes the URL and writes nothing if it fails, so a
+	// failed publish answers 503 and the client's retry (arcade retries
+	// non-permanent failures) is late again and served.
+	var (
+		serveLate func(store.MinedMark) error
+		pubErr    error
+		lateMark  store.MinedMark
+	)
+	if s.lateRegistrationEnabled && s.callbackProducer != nil {
+		serveLate = func(mark store.MinedMark) error {
+			lateMark = mark
+			pubErr = latereg.Publish(r.Context(), s.callbackProducer, req.TxID, req.CallbackURL, req.CallbackToken, mark)
+			return pubErr
+		}
+	}
 	addStart := time.Now()
-	err := s.regStore.Add(req.TxID, req.CallbackURL, req.CallbackToken)
+	late, err := s.regStore.AddServingLate(req.TxID, req.CallbackURL, req.CallbackToken, serveLate)
 	metrics.ObserveDB(s.backendLabel(), metrics.StoreRegistration, metrics.OpAdd, addStart, err)
+	if pubErr != nil {
+		metrics.IncLateRegistration(metrics.OutcomePublishFailed)
+		s.Logger.Warn("late registration: failed to publish STUMP and BLOCK_PROCESSED; nothing stored, asking the caller to retry",
+			logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+			logfields.BlockHash(lateMark.BlockHash), "error", pubErr)
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{
+			Error: "late registration callbacks could not be queued; retry",
+		})
+		return
+	}
 	if err != nil {
 		// F-050: surface the per-txid callback cap as a 429 so the caller can
 		// distinguish a quota error from a transient backend failure and back
@@ -160,6 +191,13 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		s.Logger.Error("failed to add registration", logfields.TxID(req.TxID), "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "internal server error"})
 		return
+	}
+	if late {
+		outcome := metrics.OutcomeDisabled
+		if serveLate != nil {
+			outcome = metrics.OutcomeDelivered
+		}
+		metrics.IncLateRegistration(outcome)
 	}
 
 	// Register callback URL in the broadcast registry. The token is stored
@@ -177,7 +215,8 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	// Success log so a txid's /watch registration is searchable — before this
 	// the only way to confirm a registration went through was to find it
 	// missing from a later SEEN/callback-related log line.
-	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL))
+	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+		"late", late)
 
 	writeJSON(w, http.StatusOK, WatchResponse{
 		Status:  "ok",

@@ -22,6 +22,10 @@ type dialect struct {
 	intervalSeconds func(seconds int) string
 	// onConflictDoNothing returns an INSERT suffix for idempotent insert.
 	onConflictDoNothing string
+	// typed returns the placeholder for the 1-based parameter position with
+	// an explicit type where the driver needs one to type a derived table
+	// (PostgreSQL: `$N::type`; SQLite is dynamically typed and ignores it).
+	typed func(n int, pgType string) string
 	// rewrite substitutes dialect-specific types in DDL: ${BYTEA} → bytea/blob,
 	// ${TIMESTAMPTZ} → timestamptz/datetime, ${AUTOINC} → bigserial/integer autoincrement,
 	// ${IF_NOT_EXISTS_INDEX} → IF NOT EXISTS (pg & modern sqlite both support).
@@ -32,6 +36,7 @@ func postgresDialect() *dialect {
 	return &dialect{
 		name:                "postgres",
 		placeholder:         func(n int) string { return fmt.Sprintf("$%d", n) },
+		typed:               func(n int, pgType string) string { return fmt.Sprintf("$%d::%s", n, pgType) },
 		now:                 "now()",
 		intervalSeconds:     func(s int) string { return fmt.Sprintf("now() + (%d * interval '1 second')", s) },
 		onConflictDoNothing: " ON CONFLICT DO NOTHING",
@@ -51,6 +56,7 @@ func sqliteDialect() *dialect {
 	return &dialect{
 		name:        "sqlite",
 		placeholder: func(int) string { return "?" },
+		typed:       func(int, string) string { return "?" },
 		now:         "CURRENT_TIMESTAMP",
 		intervalSeconds: func(s int) string {
 			sign := "+"
