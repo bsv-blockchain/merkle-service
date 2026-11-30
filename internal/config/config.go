@@ -584,6 +584,20 @@ type BlockConfig struct {
 	// EMPTY expected set, telling the receiver to expect zero STUMPs — which
 	// reintroduces the exact silent-loss bug the feature exists to fix.
 	EmitExpectedStumpSet *bool `yaml:"emitExpectedStumpSet" mapstructure:"emitexpectedstumpset"`
+
+	// LateRegistrationRecovery controls late registration recovery. When on,
+	// the subtree worker stamps each registered txid's record with a mined
+	// mark (block hash, height, subtree index and a single-tx STUMP) in the
+	// same batched write that sets the post-mine TTL, re-reads the marked
+	// txids once to catch registrations that landed mid-processing, and the
+	// api-server serves a /watch that arrives after its block was processed
+	// from that mark with a STUMP and a BLOCK_PROCESSED to the registering URL
+	// only — no block reprocessing. Off unless explicitly true: the producers
+	// emit StumpInline and TxIDSetHash, which every callback-delivery replica
+	// must understand first (an older one would POST a STUMP without proof
+	// bytes), so upgrade delivery, then enable. Use
+	// LateRegistrationRecoveryEnabled to read it.
+	LateRegistrationRecovery *bool `yaml:"lateRegistrationRecovery" mapstructure:"lateregistrationrecovery"`
 }
 
 // EmitExpectedStumpSetEnabled reports whether the expected-STUMP set is
@@ -593,6 +607,13 @@ type BlockConfig struct {
 // default-true rationale and the write+attach-gated-together requirement.
 func (b BlockConfig) EmitExpectedStumpSetEnabled() bool {
 	return b.EmitExpectedStumpSet == nil || *b.EmitExpectedStumpSet
+}
+
+// LateRegistrationRecoveryEnabled reports whether late registration recovery
+// is on. nil (unset, including a zero-valued BlockConfig) means disabled; only
+// an explicit true enables. See BlockConfig.LateRegistrationRecovery.
+func (b BlockConfig) LateRegistrationRecoveryEnabled() bool {
+	return b.LateRegistrationRecovery != nil && *b.LateRegistrationRecovery
 }
 
 // CallbackConfig holds callback delivery configuration.
@@ -863,6 +884,8 @@ func registerDefaults(v *viper.Viper) {
 	v.SetDefault("block.batchgetconcurrency", 4)
 	// Off-switch, not a rollout gate — see BlockConfig.EmitExpectedStumpSet.
 	v.SetDefault("block.emitexpectedstumpset", true)
+	// Opt-in — see BlockConfig.LateRegistrationRecovery.
+	v.SetDefault("block.lateregistrationrecovery", false)
 
 	// Callback
 	v.SetDefault("callback.maxretries", 5)
@@ -1036,15 +1059,16 @@ func bindEnvVars(v *viper.Viper) {
 		"subtree.seentxidlogmax":     "SUBTREE_SEEN_TXID_LOG_MAX",
 
 		// Block
-		"block.workerpoolsize":       "BLOCK_WORKER_POOL_SIZE",
-		"block.postminettlsec":       "BLOCK_POST_MINE_TTL_SEC",
-		"block.dedupcachesize":       "BLOCK_DEDUP_CACHE_SIZE",
-		"block.maxattempts":          "BLOCK_MAX_ATTEMPTS",
-		"block.retrybackoffbasems":   "BLOCK_RETRY_BACKOFF_BASE_MS",
-		"block.notfoundmaxattempts":  "BLOCK_NOT_FOUND_MAX_ATTEMPTS",
-		"block.regcachemaxmb":        "BLOCK_REG_CACHE_MAX_MB",
-		"block.batchgetconcurrency":  "BLOCK_BATCH_GET_CONCURRENCY",
-		"block.emitexpectedstumpset": "BLOCK_EMIT_EXPECTED_STUMP_SET",
+		"block.workerpoolsize":           "BLOCK_WORKER_POOL_SIZE",
+		"block.postminettlsec":           "BLOCK_POST_MINE_TTL_SEC",
+		"block.dedupcachesize":           "BLOCK_DEDUP_CACHE_SIZE",
+		"block.maxattempts":              "BLOCK_MAX_ATTEMPTS",
+		"block.retrybackoffbasems":       "BLOCK_RETRY_BACKOFF_BASE_MS",
+		"block.notfoundmaxattempts":      "BLOCK_NOT_FOUND_MAX_ATTEMPTS",
+		"block.regcachemaxmb":            "BLOCK_REG_CACHE_MAX_MB",
+		"block.batchgetconcurrency":      "BLOCK_BATCH_GET_CONCURRENCY",
+		"block.emitexpectedstumpset":     "BLOCK_EMIT_EXPECTED_STUMP_SET",
+		"block.lateregistrationrecovery": "BLOCK_LATE_REGISTRATION_RECOVERY",
 
 		// Callback
 		"callback.maxretries":          "CALLBACK_MAX_RETRIES",
