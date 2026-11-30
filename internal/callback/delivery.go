@@ -1066,7 +1066,17 @@ func (d *DeliveryService) deliverCallback(ctx context.Context, msg *kafka.Callba
 	// hex encode, and JSON marshal once per subtree instead of once per
 	// subscriber.
 	var body []byte
-	if msg.Type == kafka.CallbackStump && msg.StumpRef != "" {
+	if msg.Type == kafka.CallbackStump && len(msg.StumpInline) > 0 {
+		// Inline STUMP (late registration recovery): the bytes travel in the
+		// message, so there is no blob to fetch and nothing to memoize — the
+		// payload is specific to one registration and under a kilobyte.
+		payload.Stump = hex.EncodeToString(msg.StumpInline)
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("failed to marshal callback payload: %w", err)
+		}
+	} else if msg.Type == kafka.CallbackStump && msg.StumpRef != "" {
 		if d.stumpStore == nil {
 			return errPermanentDelivery(fmt.Errorf("stump store not configured for STUMP delivery"))
 		}
@@ -1303,13 +1313,17 @@ func readBodyCapped(r io.Reader, max int64) ([]byte, bool) {
 	return buf, n > 0
 }
 
-// buildIdempotencyKey creates a unique key for a callback delivery.
+// buildIdempotencyKey creates a unique key for a callback delivery (sent as
+// X-Idempotency-Key). STUMP and BLOCK_PROCESSED keys are scoped to the
+// registrant set like the dedup key, so a receiver that honors the header
+// does not drop a late-registration proof, or a re-driven proof for a grown
+// set, as a repeat of the regular one.
 func buildIdempotencyKey(msg *kafka.CallbackTopicMessage) string {
 	if msg.Type == kafka.CallbackBlockProcessed {
-		return msg.BlockHash + ":" + string(msg.Type)
+		return withSetHash(msg.BlockHash, msg) + ":" + string(msg.Type)
 	}
 	if msg.Type == kafka.CallbackStump {
-		return msg.BlockHash + ":" + strconv.Itoa(msg.SubtreeIndex) + ":STUMP"
+		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg) + ":STUMP"
 	}
 	if len(msg.TxIDs) > 0 {
 		return hashTxIDs(msg.TxIDs) + ":" + string(msg.Type)
@@ -1323,15 +1337,28 @@ func buildIdempotencyKey(msg *kafka.CallbackTopicMessage) string {
 // dedupKeyForMessage returns the dedup key for a message.
 func dedupKeyForMessage(msg *kafka.CallbackTopicMessage) string {
 	if msg.Type == kafka.CallbackBlockProcessed {
-		return msg.BlockHash
+		return withSetHash(msg.BlockHash, msg)
 	}
 	if msg.Type == kafka.CallbackStump {
-		return msg.BlockHash + ":" + strconv.Itoa(msg.SubtreeIndex)
+		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg)
 	}
 	if len(msg.TxIDs) > 0 {
 		return hashTxIDs(msg.TxIDs)
 	}
 	return msg.TxID
+}
+
+// withSetHash scopes a block- or subtree-level dedup key to the registrant set
+// the message was built for (CallbackTopicMessage.TxIDSetHash), so a
+// late-registration callback for one txid and the regular callback for the
+// whole subtree never dedup against each other, and a re-driven work item
+// whose registrant set grew is delivered. Messages from producers that
+// predate the field keep the bare key.
+func withSetHash(key string, msg *kafka.CallbackTopicMessage) string {
+	if msg.TxIDSetHash == "" {
+		return key
+	}
+	return key + ":" + msg.TxIDSetHash
 }
 
 // hashTxIDs produces a stable hash of a txid set for use as dedup/idempotency keys.

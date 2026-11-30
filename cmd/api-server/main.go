@@ -88,6 +88,18 @@ func main() {
 		DedupStore:          registry.CallbackDedup,
 	})
 
+	// Late registration recovery: /watch for an already-mined txid is served
+	// with a STUMP and a BLOCK_PROCESSED on the callback topic.
+	callbackProducer, err := kafka.NewProducer(cfg.Kafka.Brokers, cfg.Kafka.CallbackTopic, cfg.Kafka.TopicPartitions(), cfg.Kafka.TopicRetention(), logger)
+	if err != nil {
+		log.Fatal("failed to create callback producer: ", err)
+	}
+	defer func() { _ = callbackProducer.Close() }()
+	server.SetLateRegistrationDeps(&api.LateRegistrationDeps{
+		CallbackProducer: callbackProducer,
+		Enabled:          cfg.Block.LateRegistrationRecoveryEnabled(),
+	})
+
 	if err := server.Init(nil); err != nil {
 		log.Fatal("failed to init api server: ", err)
 	}
