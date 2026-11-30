@@ -1,7 +1,11 @@
 package kafka
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -95,11 +99,26 @@ type CallbackTopicMessage struct {
 	// the scope) and unset for BLOCK_PROCESSED (block-scoped). Unknown to
 	// the receiver — it's a producer-side hint and is not part of the
 	// arcade CallbackMessage contract.
-	SubtreeHash  string    `json:"subtreeHash,omitempty"`
-	SubtreeIndex int       `json:"subtreeIndex,omitempty"`
-	StumpRef     string    `json:"stumpRef,omitempty"`
-	RetryCount   int       `json:"retryCount,omitempty"`
-	NextRetryAt  time.Time `json:"nextRetryAt,omitempty"`
+	SubtreeHash  string `json:"subtreeHash,omitempty"`
+	SubtreeIndex int    `json:"subtreeIndex,omitempty"`
+	StumpRef     string `json:"stumpRef,omitempty"`
+	// StumpInline carries a small STUMP's bytes directly instead of a StumpRef
+	// claim check. Set by late registration recovery, where the api-server has
+	// no blob store and the single-tx STUMP is under a kilobyte. Delivery uses
+	// it when non-empty and falls back to StumpRef otherwise. Additive and
+	// omitempty: older consumers ignore it.
+	StumpInline []byte `json:"stumpInline,omitempty"`
+	// TxIDSetHash identifies the registrant set a STUMP or BLOCK_PROCESSED was
+	// built for: TxIDSetHash() of the txids the message serves. The delivery
+	// service appends it to the dedup key, so a late-registration callback for
+	// one txid (set = {txid}) and the subtree's regular STUMP (set = every
+	// registrant found at lookup) never share a key, and a re-driven work item
+	// that picked up a new registrant is delivered rather than deduped against
+	// the smaller set. Additive and omitempty: older consumers ignore it and
+	// key as before.
+	TxIDSetHash string    `json:"txidSetHash,omitempty"`
+	RetryCount  int       `json:"retryCount,omitempty"`
+	NextRetryAt time.Time `json:"nextRetryAt,omitempty"`
 
 	// BypassDedup marks a callback that must be delivered even if the
 	// delivery-side dedup set already holds its key — set only on
@@ -275,4 +294,15 @@ func DecodeCallbackTopicMessage(data []byte) (*CallbackTopicMessage, error) {
 	var msg CallbackTopicMessage
 	err := json.Unmarshal(data, &msg)
 	return &msg, err
+}
+
+// TxIDSetHash is a stable 16-hex-character hash of a txid set, independent of
+// order. Producers put it in CallbackTopicMessage.TxIDSetHash for STUMP and
+// BLOCK_PROCESSED messages; see that field for why.
+func TxIDSetHash(txids []string) string {
+	sorted := make([]string, len(txids))
+	copy(sorted, txids)
+	sort.Strings(sorted)
+	h := sha256.Sum256([]byte(strings.Join(sorted, ",")))
+	return hex.EncodeToString(h[:8])
 }

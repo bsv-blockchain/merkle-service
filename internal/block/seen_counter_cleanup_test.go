@@ -58,12 +58,12 @@ func TestProcessBlockSubtree_DeletesSeenCountersForMinedTxids(t *testing.T) {
 
 	_, err = ProcessBlockSubtree(
 		context.Background(),
-		"st-seen", 10, "blk-seen", "http://unroutable.invalid",
+		"st-seen", 10, "blk-seen", 0, "http://unroutable.invalid",
 		datahub.NewClient(1, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		"", "",
 		seen,
 		testLogger(),
