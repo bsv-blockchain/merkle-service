@@ -669,9 +669,9 @@ func (s *SubtreeWorkerService) decrementCounterAndMaybeEmit(ctx context.Context,
 }
 
 // publishSubtreeCallbacks publishes one CallbackTopicMessage per callbackURL per subtree.
-// The STUMP bytes are written once to the blob store (content-addressed, so the
-// same blob is reused across every callback URL for this subtree), and each
-// Kafka message carries only the reference.
+// Each callback URL's own STUMP is written to the blob store (content-addressed,
+// so URLs whose txid sets happen to coincide share a blob), and each Kafka
+// message carries only the reference to its URL's STUMP (issue #282).
 //
 // Returns a non-nil error if the blob-store write fails OR if any per-URL
 // encode/publish fails. The loop continues past a single per-URL failure so
@@ -690,19 +690,36 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			workMsg.BlockHash, workMsg.SubtreeIndex)
 	}
 
-	stumpRef, err := s.stumpStore.Put(result.StumpData, uint64(workMsg.BlockHeight))
-	if err != nil {
-		// Without a ref, downstream delivery can't fetch the STUMP — skip this
-		// subtree's callbacks entirely rather than publishing broken messages.
-		s.Logger.Error(
-			"failed to store STUMP blob; skipping subtree callbacks",
-			logfields.BlockHash(workMsg.BlockHash),
-			logfields.SubtreeIndex(workMsg.SubtreeIndex),
-			"callback_url_count", len(result.CallbackGroups),
-			"error", err,
-		)
-		return fmt.Errorf("storing STUMP blob for block %s subtree %d: %w",
-			workMsg.BlockHash, workMsg.SubtreeIndex, err)
+	// Write every URL's blob before publishing anything, so a store failure
+	// never leaves a published message pointing at a ref that was not stored.
+	stumpRefs := make(map[string]string, len(result.CallbackGroups))
+	for callbackURL := range result.CallbackGroups {
+		data, ok := result.Stumps[callbackURL]
+		if !ok || len(data) == 0 {
+			s.Logger.Error(
+				"no STUMP built for callback URL; skipping subtree callbacks",
+				logfields.BlockHash(workMsg.BlockHash),
+				logfields.SubtreeIndex(workMsg.SubtreeIndex),
+				logfields.CallbackURL(callbackURL),
+			)
+			return fmt.Errorf("no STUMP for callback URL %s in block %s subtree %d",
+				callbackURL, workMsg.BlockHash, workMsg.SubtreeIndex)
+		}
+		stumpRef, err := s.stumpStore.Put(data, uint64(workMsg.BlockHeight))
+		if err != nil {
+			// Without a ref, downstream delivery can't fetch the STUMP — skip this
+			// subtree's callbacks entirely rather than publishing broken messages.
+			s.Logger.Error(
+				"failed to store STUMP blob; skipping subtree callbacks",
+				logfields.BlockHash(workMsg.BlockHash),
+				logfields.SubtreeIndex(workMsg.SubtreeIndex),
+				"callback_url_count", len(result.CallbackGroups),
+				"error", err,
+			)
+			return fmt.Errorf("storing STUMP blob for block %s subtree %d: %w",
+				workMsg.BlockHash, workMsg.SubtreeIndex, err)
+		}
+		stumpRefs[callbackURL] = stumpRef
 	}
 
 	// Track the first error so the caller can re-drive the whole work item,
@@ -722,7 +739,7 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			BlockHash:     workMsg.BlockHash,
 			SubtreeHash:   workMsg.SubtreeHash,
 			SubtreeIndex:  workMsg.SubtreeIndex,
-			StumpRef:      stumpRef,
+			StumpRef:      stumpRefs[callbackURL],
 			// A /reprocess (OverrideCallbackURL != "") is an explicit
 			// re-emit request whose callbacks must bypass the delivery-side
 			// dedup set, or a re-run after a reorg would be silently
