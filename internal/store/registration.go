@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -178,16 +177,26 @@ func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken 
 		}
 
 		late := mined && !found
-		if late && serveLate != nil && (served == nil || !sameMark(*served, mark)) {
-			// Serve before the write: if it fails nothing is stored and the
-			// client's retry is late again. A CAS retry serves again only if
-			// the mark changed meanwhile (a re-mine, or the same block split
-			// into subtrees differently, whose block path ran before this URL
-			// was written and so did not serve it).
-			if err := serveLate(mark); err != nil {
+		// Serve before the write: if it fails nothing is stored and the
+		// client's retry is late again. A CAS retry serves again only if the
+		// mark changed meanwhile (a re-mine, or the same block laid out in
+		// different subtrees — teranode partitions a legacy block by the
+		// receiving node's setting, so two datahubs can disagree). That also
+		// holds when a concurrent identical /watch stored the URL in
+		// between: the caller must learn the mark that is current when this
+		// call completes, not only the one it served first.
+		moved := served != nil && mined && !served.Same(mark)
+		if serveLate != nil && ((late && served == nil) || moved) {
+			err := serveLate(mark)
+			switch {
+			case err == nil:
+				served = &mark
+			case !found:
 				return false, err
 			}
-			served = &mark
+			// A failed repeat serve for a URL that is already stored is
+			// not an error: the registration exists, and asking the caller
+			// to retry would turn it into a re-watch that drops the mark.
 		}
 
 		wp := s.client.WritePolicy(s.maxRetries, s.retryBaseMs)
@@ -205,16 +214,18 @@ func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken 
 			// in the shipped aerospike.conf). Every other update re-arms the
 			// record as before — in particular a URL watching the txid again,
 			// which is how a subscriber follows its tx after a reorg.
-			if late {
+			if late || served != nil {
 				wp.Expiration = as.TTLDontUpdate
 			}
 		}
 
 		bins := as.BinMap{callbacksBin: next}
-		if found && mined {
+		if found && mined && served == nil {
 			// A URL already on a mined record watching again is following its
 			// tx after a reorg, so the mark may name an orphaned block. Drop it
-			// along with the re-arm; the next mine stamps a fresh one.
+			// along with the re-arm; the next mine stamps a fresh one. Not
+			// after a serve: then this call is the late registration, and a
+			// concurrent identical /watch stored the URL between attempts.
 			for _, b := range []string{minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin} {
 				bins[b] = nil
 			}
@@ -234,11 +245,6 @@ func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken 
 	// Persistent contention: surface as a transient error rather than silently
 	// dropping the registration. The caller may retry.
 	return false, fmt.Errorf("failed to add registration: generation contention after %d attempts", addCASMaxAttempts)
-}
-
-// sameMark reports whether two marks carry the same proof.
-func sameMark(a, b MinedMark) bool {
-	return a.BlockHash == b.BlockHash && a.SubtreeIndex == b.SubtreeIndex && bytes.Equal(a.Path, b.Path)
 }
 
 // parseMinedMark decodes the mined mark bins of a registration record. A

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -202,6 +203,181 @@ func TestRegistrationStore_MarkMovedDuringServeIsServedAgain(t *testing.T) {
 		if fmt.Sprint(served) != tc.want {
 			t.Errorf("%s served %v, want %s", url, served, tc.want)
 		}
+	}
+}
+
+// TestRegistrationStore_LateAtCap_NothingServed: a new URL on a marked record
+// that is already at the per-txid cap is refused before anything is served.
+func TestRegistrationStore_LateAtCap_NothingServed(t *testing.T) {
+	client := newAerospikeClient(t)
+	regStore := store.NewRegistrationStore(client, uniqueSet(t, "reg_latecap"), 3, 100, 1, slog.Default())
+
+	txid := "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+	if err := regStore.Add(txid, "https://a.example/cb", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "blk", Path: []byte{1}}}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	served := 0
+	_, err := regStore.AddServingLate(txid, "https://late.example/cb", "", func(store.MinedMark) error { served++; return nil })
+	if !errors.Is(err, store.ErrMaxCallbacksPerTxIDExceeded) || served != 0 {
+		t.Fatalf("at cap: err %v, served %d; want ErrMaxCallbacksPerTxIDExceeded and nothing served", err, served)
+	}
+}
+
+// TestRegistrationStore_CapReachedDuringServe: another subscriber takes the
+// last slot while a late registration is being served, so the write loses the
+// CAS and the retry finds the record at the cap. The callbacks were already
+// queued; this is the one case where a served URL is refused.
+func TestRegistrationStore_CapReachedDuringServe(t *testing.T) {
+	client := newAerospikeClient(t)
+	regStore := store.NewRegistrationStore(client, uniqueSet(t, "reg_capserve"), 3, 100, 2, slog.Default())
+
+	txid := "dcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdc"
+	if err := regStore.Add(txid, "https://a.example/cb", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "blk", Path: []byte{1}}}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	served := 0
+	_, err := regStore.AddServingLate(txid, "https://late.example/cb", "", func(store.MinedMark) error {
+		served++
+		_, addErr := regStore.AddServingLate(txid, "https://b.example/cb", "", nil)
+		return addErr
+	})
+	if !errors.Is(err, store.ErrMaxCallbacksPerTxIDExceeded) || served != 1 {
+		t.Fatalf("err %v, served %d; want ErrMaxCallbacksPerTxIDExceeded after one serve", err, served)
+	}
+	if entries, err := regStore.Get(txid); err != nil || len(entries) != 2 {
+		t.Fatalf("Get = %+v, %v; want a.example and b.example only", entries, err)
+	}
+}
+
+// TestRegistrationStore_SameLateWatchTwiceAtOnce_KeepsMarkAndTTL: two
+// identical late /watch calls overlap. The one whose write loses the CAS
+// finds its URL already there on the retry; it is still the late
+// registration, not a re-watch, so it reports late and leaves both the mark
+// and the post-mine TTL in place.
+func TestRegistrationStore_SameLateWatchTwiceAtOnce_KeepsMarkAndTTL(t *testing.T) {
+	client := newAerospikeClient(t)
+	setName := uniqueSet(t, "reg_twice")
+	regStore := store.NewRegistrationStore(client, setName, 3, 100, 0, slog.Default())
+
+	txid := "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+	if err := regStore.Add(txid, "https://a.example/cb", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "blk", Path: []byte{1}}}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	late, err := regStore.AddServingLate(txid, "https://late.example/cb", "", func(store.MinedMark) error {
+		_, innerErr := regStore.AddServingLate(txid, "https://late.example/cb", "", func(store.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late {
+		t.Fatalf("outer call = late %v, err %v; want true, nil", late, err)
+	}
+	served := 0
+	if late, err := regStore.AddServingLate(txid, "https://other.example/cb", "", func(store.MinedMark) error { served++; return nil }); err != nil || !late || served != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, served, err)
+	}
+	key, err := as.NewKey("test", setName, txid)
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+	rec, err := client.Client().GetHeader(nil, key)
+	if err != nil {
+		t.Fatalf("GetHeader: %v", err)
+	}
+	if rec.Expiration < 1700 || rec.Expiration > 1800 {
+		t.Errorf("record TTL = %d s, want ~1800 (post-mine TTL kept, not re-armed)", rec.Expiration)
+	}
+}
+
+// TestRegistrationStore_MarkMovedAndURLStoredMeanwhile_ServesTheCurrentMark:
+// while a late registration is being served, the block is processed again
+// with a different subtree layout and a concurrent identical /watch stores
+// the URL. The first call's write loses the CAS and finds its URL already
+// there, but under a mark it has not served; it serves that one too, so its
+// caller learns the mark that is current, and keeps the mark.
+func TestRegistrationStore_MarkMovedAndURLStoredMeanwhile_ServesTheCurrentMark(t *testing.T) {
+	client := newAerospikeClient(t)
+	regStore := store.NewRegistrationStore(client, uniqueSet(t, "reg_relaid"), 3, 100, 0, slog.Default())
+
+	txid := "fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa"
+	if err := regStore.Add(txid, "https://a.example/cb", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "blk", Path: []byte{1}}}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	relaid := store.MinedMark{BlockHash: "blk", SubtreeIndex: 3, Path: []byte{7}}
+	var served []int
+	late, err := regStore.AddServingLate(txid, "https://late.example/cb", "", func(m store.MinedMark) error {
+		served = append(served, m.SubtreeIndex)
+		if len(served) > 1 {
+			return nil
+		}
+		if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: relaid}, 30*time.Minute); err != nil {
+			return err
+		}
+		_, innerErr := regStore.AddServingLate(txid, "https://late.example/cb", "", func(store.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late || len(served) != 2 || served[0] != 0 || served[1] != 3 {
+		t.Fatalf("late %v, served subtrees %v, err %v; want true, [0 3], nil", late, served, err)
+	}
+	again := 0
+	if late, err := regStore.AddServingLate(txid, "https://other.example/cb", "", func(store.MinedMark) error { again++; return nil }); err != nil || !late || again != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, again, err)
+	}
+}
+
+// TestRegistrationStore_RepeatServeFailsForAStoredURL_IsNotAnError: as above,
+// but serving the mark that became current fails. The registration exists (a
+// concurrent identical /watch stored it), so the call succeeds: an error
+// would send the caller back as a re-watch, which drops the mark.
+func TestRegistrationStore_RepeatServeFailsForAStoredURL_IsNotAnError(t *testing.T) {
+	client := newAerospikeClient(t)
+	regStore := store.NewRegistrationStore(client, uniqueSet(t, "reg_repeatfail"), 3, 100, 0, slog.Default())
+
+	txid := "fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb"
+	if err := regStore.Add(txid, "https://a.example/cb", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: {BlockHash: "blk", Path: []byte{1}}}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	relaid := store.MinedMark{BlockHash: "blk", SubtreeIndex: 3, Path: []byte{7}}
+	calls := 0
+	late, err := regStore.AddServingLate(txid, "https://late.example/cb", "tok-new", func(store.MinedMark) error {
+		calls++
+		if calls > 1 {
+			return errors.New("kafka unavailable")
+		}
+		if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: relaid}, 30*time.Minute); err != nil {
+			return err
+		}
+		_, innerErr := regStore.AddServingLate(txid, "https://late.example/cb", "tok-old", func(store.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late || calls != 2 {
+		t.Fatalf("late %v, serve calls %d, err %v; want true, 2, nil", late, calls, err)
+	}
+	// The call that succeeded carried the newer token; it must be the one
+	// stored, as for any /watch that finds its URL already there.
+	entries, getErr := regStore.Get(txid)
+	if getErr != nil {
+		t.Fatalf("Get: %v", getErr)
+	}
+	if !slices.Contains(entries, store.CallbackEntry{URL: "https://late.example/cb", Token: "tok-new"}) {
+		t.Errorf("entries = %+v, want the late URL stored with tok-new", entries)
+	}
+	again := 0
+	if late, err := regStore.AddServingLate(txid, "https://other.example/cb", "", func(store.MinedMark) error { again++; return nil }); err != nil || !late || again != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, again, err)
 	}
 }
 

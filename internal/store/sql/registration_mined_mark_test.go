@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -220,5 +221,208 @@ func TestRegistrationStore_BatchMarkMined_ManyRowsAcrossChunks(t *testing.T) {
 		if got.SubtreeIndex != want.SubtreeIndex || !bytes.Equal(got.Path, want.Path) || got.BlockHeight != 42 {
 			t.Errorf("%s: mark = %+v, want %+v", txid, got, want)
 		}
+	}
+}
+
+// lateBlock is the block hash of the mark markedRow stamps.
+const lateBlock = "blk"
+
+// markedRow returns a store whose lateTxID row holds one URL and a mined mark.
+func markedRow(t *testing.T, maxCallbacks int) *registrationStore {
+	t.Helper()
+	db, d := newTestDB(t)
+	s := newRegistrationStore(db, d, maxCallbacks)
+	if err := s.Add(lateTxID, "http://cb1", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: lateBlock, Path: []byte{9}}}, time.Hour); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	return s
+}
+
+// TestRegistrationStore_LateAtCap_NothingServed: a new URL on a marked row
+// that is already at the per-txid cap is refused before anything is served.
+func TestRegistrationStore_LateAtCap_NothingServed(t *testing.T) {
+	s := markedRow(t, 1)
+	served := 0
+	_, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error { served++; return nil })
+	if !errors.Is(err, storepkg.ErrMaxCallbacksPerTxIDExceeded) || served != 0 {
+		t.Fatalf("at cap: err %v, served %d; want ErrMaxCallbacksPerTxIDExceeded and nothing served", err, served)
+	}
+}
+
+// TestRegistrationStore_ServeRunsOutsideTheTransaction: while a late
+// registration's serve (the API's Kafka publish) is in progress, the row is
+// not locked — the block path can write a mark and another subscriber can
+// register — and once the serve returns the URL is stored. A slow publish
+// therefore cannot stall the txid or outlive the insert's transaction.
+func TestRegistrationStore_ServeRunsOutsideTheTransaction(t *testing.T) {
+	s := markedRow(t, 0)
+	serving, release := make(chan struct{}), make(chan struct{})
+	type result struct {
+		late bool
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		late, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error {
+			close(serving)
+			<-release
+			return nil
+		})
+		done <- result{late, err}
+	}()
+	<-serving
+
+	other := make(chan error, 2)
+	go func() { other <- s.Add(lateTxID, "http://cb2", "") }()
+	go func() { // the block path stamping the same row again (a re-driven work item)
+		other <- s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: lateBlock, Path: []byte{9}}}, time.Hour)
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-other:
+			if err != nil {
+				t.Fatalf("write during the serve: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("a write for the txid blocked while the late registration was being served")
+		}
+	}
+
+	close(release)
+	if r := <-done; r.err != nil || !r.late {
+		t.Fatalf("AddServingLate = late %v, err %v; want true, nil", r.late, r.err)
+	}
+	entries, err := s.Get(lateTxID)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("Get = %+v, %v; want cb1, cb2 and the late URL", entries, err)
+	}
+}
+
+// TestRegistrationStore_MarkMovedDuringServeIsServedAgain: the block path
+// re-stamps the row while a late registration is being served (a re-mine).
+// The second transaction sees a mark it has not served and serves that too
+// before storing the URL.
+func TestRegistrationStore_MarkMovedDuringServeIsServedAgain(t *testing.T) {
+	s := markedRow(t, 0)
+	var served []string
+	late, err := s.AddServingLate(lateTxID, "http://late", "", func(m storepkg.MinedMark) error {
+		served = append(served, m.BlockHash)
+		if len(served) == 1 {
+			return s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: "blk2", Path: []byte{8}}}, time.Hour)
+		}
+		return nil
+	})
+	if err != nil || !late || len(served) != 2 || served[0] != lateBlock || served[1] != "blk2" {
+		t.Fatalf("late %v, served %v, err %v; want true, [blk blk2], nil", late, served, err)
+	}
+	if entries, err := s.Get(lateTxID); err != nil || len(entries) != 2 {
+		t.Fatalf("Get = %+v, %v; want both URLs", entries, err)
+	}
+}
+
+// TestRegistrationStore_SameLateWatchTwiceAtOnce_KeepsTheMark: two identical
+// late /watch calls overlap. The one that stores second finds its URL already
+// there; it is still the late registration, not a re-watch, so it reports
+// late and leaves the mark for other subscribers.
+func TestRegistrationStore_SameLateWatchTwiceAtOnce_KeepsTheMark(t *testing.T) {
+	s := markedRow(t, 0)
+	late, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error {
+		_, innerErr := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late {
+		t.Fatalf("outer call = late %v, err %v; want true, nil", late, err)
+	}
+	served := 0
+	if late, err := s.AddServingLate(lateTxID, "http://other", "", func(storepkg.MinedMark) error { served++; return nil }); err != nil || !late || served != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, served, err)
+	}
+}
+
+// TestRegistrationStore_CapReachedDuringServe: another subscriber takes the
+// last slot while a late registration is being served. The callbacks were
+// already queued, so this is the one case where a served URL is refused.
+func TestRegistrationStore_CapReachedDuringServe(t *testing.T) {
+	s := markedRow(t, 2)
+	served := 0
+	_, err := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error {
+		served++
+		return s.Add(lateTxID, "http://cb2", "")
+	})
+	if !errors.Is(err, storepkg.ErrMaxCallbacksPerTxIDExceeded) || served != 1 {
+		t.Fatalf("err %v, served %d; want ErrMaxCallbacksPerTxIDExceeded after one serve", err, served)
+	}
+	if entries, err := s.Get(lateTxID); err != nil || len(entries) != 2 {
+		t.Fatalf("Get = %+v, %v; want cb1 and cb2 only", entries, err)
+	}
+}
+
+// TestRegistrationStore_MarkMovedAndURLStoredMeanwhile_ServesTheCurrentMark:
+// while a late registration is being served, the block is processed again
+// with a different subtree layout and a concurrent identical /watch stores
+// the URL. The first call finds its URL already there, but under a mark it
+// has not served; it serves that one too, so its caller learns the mark that
+// is current, and keeps the mark for other subscribers.
+func TestRegistrationStore_MarkMovedAndURLStoredMeanwhile_ServesTheCurrentMark(t *testing.T) {
+	s := markedRow(t, 0)
+	relaid := storepkg.MinedMark{BlockHash: lateBlock, SubtreeIndex: 3, Path: []byte{7}}
+	var served []int
+	late, err := s.AddServingLate(lateTxID, "http://late", "", func(m storepkg.MinedMark) error {
+		served = append(served, m.SubtreeIndex)
+		if len(served) > 1 {
+			return nil
+		}
+		if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: relaid}, time.Hour); err != nil {
+			return err
+		}
+		_, innerErr := s.AddServingLate(lateTxID, "http://late", "", func(storepkg.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late || len(served) != 2 || served[0] != 0 || served[1] != 3 {
+		t.Fatalf("late %v, served subtrees %v, err %v; want true, [0 3], nil", late, served, err)
+	}
+	again := 0
+	if late, err := s.AddServingLate(lateTxID, "http://other", "", func(storepkg.MinedMark) error { again++; return nil }); err != nil || !late || again != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, again, err)
+	}
+}
+
+// TestRegistrationStore_RepeatServeFailsForAStoredURL_IsNotAnError: as above,
+// but serving the mark that became current fails. The registration exists (a
+// concurrent identical /watch stored it), so the call succeeds: an error
+// would send the caller back as a re-watch, which drops the mark.
+func TestRegistrationStore_RepeatServeFailsForAStoredURL_IsNotAnError(t *testing.T) {
+	s := markedRow(t, 0)
+	relaid := storepkg.MinedMark{BlockHash: lateBlock, SubtreeIndex: 3, Path: []byte{7}}
+	calls := 0
+	late, err := s.AddServingLate(lateTxID, "http://late", "tok-new", func(storepkg.MinedMark) error {
+		calls++
+		if calls > 1 {
+			return errors.New("kafka unavailable")
+		}
+		if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: relaid}, time.Hour); err != nil {
+			return err
+		}
+		_, innerErr := s.AddServingLate(lateTxID, "http://late", "tok-old", func(storepkg.MinedMark) error { return nil })
+		return innerErr
+	})
+	if err != nil || !late || calls != 2 {
+		t.Fatalf("late %v, serve calls %d, err %v; want true, 2, nil", late, calls, err)
+	}
+	// The call that succeeded carried the newer token; it must be the one
+	// stored, as for any /watch that finds its URL already there.
+	entries, getErr := s.Get(lateTxID)
+	if getErr != nil {
+		t.Fatalf("Get: %v", getErr)
+	}
+	if !slices.Contains(entries, storepkg.CallbackEntry{URL: "http://late", Token: "tok-new"}) {
+		t.Errorf("entries = %+v, want the late URL stored with tok-new", entries)
+	}
+	again := 0
+	if late, err := s.AddServingLate(lateTxID, "http://other", "", func(storepkg.MinedMark) error { again++; return nil }); err != nil || !late || again != 1 {
+		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, again, err)
 	}
 }

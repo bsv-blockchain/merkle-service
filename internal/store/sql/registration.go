@@ -36,31 +36,85 @@ func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 	return err
 }
 
+// addServeMaxAttempts bounds how often AddServingLate re-runs its transaction
+// after serving a late registration; see there.
+const addServeMaxAttempts = 5
+
 // AddServingLate registers callbackURL + callbackToken for txid. When the row
 // carries a mined mark (see BatchMarkMined) and this call adds the URL, it is
-// a late registration: serveLate runs before the URL insert, inside the
-// transaction, and a failure rolls everything back. Re-adding an
+// a late registration, served before the URL is stored. Re-adding an
 // already-known URL refreshes the token (set semantics on URL, idempotent on
-// the row), is not late, and drops the mark (see the interface). When maxCallbacksPerTxID > 0, exceeding the cap
-// returns store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to
-// HTTP 429. expires_at is never touched here: INSERT ... ON CONFLICT DO
-// NOTHING leaves the post-mine TTL of an existing row alone.
+// the row), is not late, and drops the mark (see the interface). When
+// maxCallbacksPerTxID > 0, exceeding the cap returns
+// store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to HTTP 429.
+// expires_at is never touched here: INSERT ... ON CONFLICT DO NOTHING leaves
+// the post-mine TTL of an existing row alone.
+//
+// serveLate (a Kafka publish) never runs inside a transaction: holding the
+// parent-row lock — on SQLite the global write lock — across a slow publish
+// would stall the subtree worker's mark write and every other /watch for the
+// txid, and a publish that outlived the transaction's deadline would roll the
+// insert back after the callbacks were queued. Instead the transaction that
+// finds a late registration ends without writing, serveLate runs, and a
+// second transaction re-checks the row and inserts the URL. That second pass
+// sees whatever changed meanwhile: the same mark (insert), a different mark
+// (serve again, like the Aerospike CAS retry — also when a concurrent
+// identical /watch stored the URL in between), the URL already present under
+// the same mark (nothing more to do), or the cap reached
+// (ErrMaxCallbacksPerTxIDExceeded although the STUMP was queued). A served
+// URL ends up not registered in that case, when the write itself fails, and
+// when the mark keeps changing for addServeMaxAttempts passes.
 //
 // Concurrency: on Postgres readMinedMark takes a SELECT ... FOR UPDATE on the
 // parent `registrations` row, held to commit, so two concurrent Add calls for
 // the same txid can't both observe count == max-1 and both succeed, and a
 // subtree worker's mined-mark write cannot slip between the mark read and the
-// URL insert (it either waits for this commit, so its post-mark re-read sees
-// the URL, or committed first, so the mark read sees it).
-// On SQLite the database serializes writers globally (BEGIN IMMEDIATE in the
-// driver), so the count-then-insert pair is already atomic without an
+// URL insert of one transaction (it either waits for this commit, so its
+// post-mark re-read sees the URL, or committed first, so the mark read sees
+// it). On SQLite the database serializes writers globally (BEGIN IMMEDIATE in
+// the driver), so the count-then-insert pair is already atomic without an
 // explicit lock.
 func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(storepkg.MinedMark) error) (bool, error) {
+	var served *storepkg.MinedMark
+	for attempt := 0; attempt < addServeMaxAttempts; attempt++ {
+		late, toServe, stored, err := s.addOnce(txid, callbackURL, callbackToken, serveLate != nil, served)
+		if err != nil {
+			return false, err
+		}
+		if toServe == nil {
+			return late || served != nil, nil
+		}
+		switch err := serveLate(*toServe); {
+		case err == nil:
+			served = toServe
+		case !stored:
+			return false, err
+		default:
+			// A failed repeat serve for a URL that is already stored is not
+			// an error: the registration exists, and asking the caller to
+			// retry would turn it into a re-watch that drops the mark. One
+			// more pass, serving nothing, refreshes the URL's token as any
+			// pass that finds the URL stored does.
+			if _, _, _, err := s.addOnce(txid, callbackURL, callbackToken, false, served); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("failed to add registration: mined mark kept changing over %d attempts", addServeMaxAttempts)
+}
+
+// addOnce is one AddServingLate transaction. It returns toServe != nil, with
+// nothing written, when the row carries a mark the caller has not served yet
+// (served is the mark it already served, if any) and canServe is set; the
+// caller serves that mark and calls again. stored reports that the URL was
+// already on the row then (a concurrent identical /watch stored it).
+func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, canServe bool, served *storepkg.MinedMark) (late bool, toServe *storepkg.MinedMark, stored bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -69,12 +123,12 @@ func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken stri
 		s.d.placeholder(1), s.d.onConflictDoNothing,
 	)
 	if _, err := tx.ExecContext(ctx, insertReg, txid); err != nil {
-		return false, fmt.Errorf("insert registration: %w", err)
+		return false, nil, false, fmt.Errorf("insert registration: %w", err)
 	}
 
 	mark, mined, markErr := s.readMinedMark(ctx, tx, txid)
 	if markErr != nil {
-		return false, markErr
+		return false, nil, false, markErr
 	}
 
 	// The probe runs when the cap needs it or when the row is mined: a URL
@@ -95,6 +149,13 @@ func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken stri
 		var exists int
 		switch err := tx.QueryRowContext(ctx, probeQ, txid, callbackURL).Scan(&exists); err {
 		case nil:
+			// This call already served a mark, a concurrent identical
+			// /watch stored the URL, and the mark has changed since: serve
+			// the current one too, so the caller learns it (see the
+			// Aerospike store for when a mark changes).
+			if mined && canServe && served != nil && !served.Same(mark) {
+				return false, &mark, true, nil
+			}
 			// URL already present — refresh its token and commit. Without
 			// this UPDATE a token rotation would never propagate.
 			updateTokenQ := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
@@ -102,25 +163,27 @@ func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken stri
 				s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 			)
 			if _, updateErr := tx.ExecContext(ctx, updateTokenQ, callbackToken, txid, callbackURL); updateErr != nil {
-				return false, fmt.Errorf("refresh callback token: %w", updateErr)
+				return false, nil, false, fmt.Errorf("refresh callback token: %w", updateErr)
 			}
-			if mined {
+			if mined && served == nil {
 				// A URL already on a mined row watching again is following its
 				// tx after a reorg, so the mark may name an orphaned block.
-				// Drop it; the next mine stamps a fresh one.
+				// Drop it; the next mine stamps a fresh one. Not after a serve:
+				// then this call is the late registration, and a concurrent
+				// identical /watch stored the URL first.
 				clearQ := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
 					"UPDATE registrations SET mined_block_hash = NULL, mined_block_height = NULL, mined_subtree_index = NULL, mined_path = NULL WHERE txid = %s",
 					s.d.placeholder(1),
 				)
 				if _, clearErr := tx.ExecContext(ctx, clearQ, txid); clearErr != nil {
-					return false, fmt.Errorf("clear mined mark: %w", clearErr)
+					return false, nil, false, fmt.Errorf("clear mined mark: %w", clearErr)
 				}
 			}
-			return false, tx.Commit()
+			return false, nil, false, tx.Commit()
 		case sql.ErrNoRows:
 			// fall through to count + insert
 		default:
-			return false, fmt.Errorf("probe registration url: %w", err)
+			return false, nil, false, fmt.Errorf("probe registration url: %w", err)
 		}
 	}
 
@@ -128,10 +191,10 @@ func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken stri
 		countQ := fmt.Sprintf("SELECT COUNT(*) FROM registration_urls WHERE txid = %s", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
 		var count int
 		if err := tx.QueryRowContext(ctx, countQ, txid).Scan(&count); err != nil {
-			return false, fmt.Errorf("count registration urls: %w", err)
+			return false, nil, false, fmt.Errorf("count registration urls: %w", err)
 		}
 		if count >= s.maxCallbacksPerTxID {
-			return false, storepkg.ErrMaxCallbacksPerTxIDExceeded
+			return false, nil, false, storepkg.ErrMaxCallbacksPerTxIDExceeded
 		}
 	}
 
@@ -143,24 +206,19 @@ func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken stri
 		s.d.placeholder(1), s.d.placeholder(2), s.d.placeholder(3),
 	)
 	// Here the URL is new to the row, so a mark makes this a late
-	// registration. Serve it before the insert: a failure rolls back and the
-	// client's retry is late again.
-	// ponytail: serveLate (a Kafka publish) runs under the parent-row lock on
-	// Postgres, so a slow publish delays other /watch calls and the mark write
-	// for this one txid; commit, publish, then insert in a second transaction
-	// if that ever shows up.
-	if mined && serveLate != nil {
-		if err := serveLate(mark); err != nil {
-			return false, err
-		}
+	// registration. Hand an unserved mark back to the caller, which serves it
+	// outside this transaction (the deferred rollback discards nothing: a
+	// marked row already existed) and calls again to insert.
+	if mined && canServe && (served == nil || !served.Same(mark)) {
+		return false, &mark, false, nil
 	}
 	if _, err := tx.ExecContext(ctx, insertURL, txid, callbackURL, callbackToken); err != nil {
-		return false, fmt.Errorf("insert registration url: %w", err)
+		return false, nil, false, fmt.Errorf("insert registration url: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return false, nil, false, err
 	}
-	return mined, nil
+	return mined, nil, false, nil
 }
 
 // readMinedMark reads the mined mark columns of a registrations row inside

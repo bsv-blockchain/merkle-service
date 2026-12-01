@@ -455,7 +455,16 @@ func TestPostgres_MinedMark(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				lateMined, lateErr = r.AddServingLate(txid, "http://cb-late", "", nil)
+				// Odd rounds pass a serve callback, which moves the URL insert
+				// into a second transaction after the mark was read; a late
+				// registration then counts only if the callback really ran.
+				if i%2 == 0 {
+					lateMined, lateErr = r.AddServingLate(txid, "http://cb-late", "", nil)
+					return
+				}
+				served := false
+				_, lateErr = r.AddServingLate(txid, "http://cb-late", "", func(store.MinedMark) error { served = true; return nil })
+				lateMined = served
 			}()
 			close(start)
 			wg.Wait()
@@ -469,6 +478,54 @@ func TestPostgres_MinedMark(t *testing.T) {
 			if !lateMined && !seen {
 				t.Fatalf("%s: the late URL was neither served from the mark nor seen by the re-read", txid)
 			}
+		}
+	})
+
+	t.Run("serve runs outside the row lock", func(t *testing.T) {
+		// While a late registration's serve (the API's Kafka publish) is in
+		// progress, the block path can stamp the same row and another
+		// subscriber can register; afterwards the late URL is stored.
+		txid := fmt.Sprintf("sl%062d", 0)
+		mark := store.MinedMark{BlockHash: "b", Path: []byte{1}}
+		if err := r.Add(txid, "http://cb-one", ""); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if err := r.BatchMarkMined(map[string]store.MinedMark{txid: mark}, time.Hour); err != nil {
+			t.Fatalf("BatchMarkMined: %v", err)
+		}
+		serving, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			late, err := r.AddServingLate(txid, "http://cb-late", "", func(store.MinedMark) error {
+				close(serving)
+				<-release
+				return nil
+			})
+			if err == nil && !late {
+				err = errors.New("not reported late")
+			}
+			done <- err
+		}()
+		<-serving
+		other := make(chan error, 2)
+		go func() { other <- r.Add(txid, "http://cb-two", "") }()
+		go func() { other <- r.BatchMarkMined(map[string]store.MinedMark{txid: mark}, time.Hour) }()
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-other:
+				if err != nil {
+					t.Fatalf("write during the serve: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("a write for the txid blocked while the late registration was being served")
+			}
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("AddServingLate: %v", err)
+		}
+		if entries, err := r.Get(txid); err != nil || len(entries) != 3 {
+			t.Fatalf("Get = %+v, %v; want cb-one, cb-two and cb-late", entries, err)
 		}
 	})
 
