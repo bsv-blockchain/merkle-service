@@ -18,7 +18,7 @@ The callback delivery system SHALL check whether a specific txid/callbackURL/typ
 - **THEN** the dedup key SHALL be computed from `blockHash:callbackURL:BLOCK_PROCESSED`
 
 #### Scenario: STUMP for a grown registrant set
-- **WHEN** a re-driven subtree work item publishes a STUMP for URL U whose registrant set differs from the set already delivered to U for that block and subtree
+- **WHEN** `block.lateRegistrationRecovery` is enabled and a re-driven subtree work item publishes a STUMP for URL U whose registrant set differs from the set already delivered to U for that block and subtree
 - **THEN** the dedup keys differ and the new STUMP SHALL be delivered
 
 #### Scenario: Multi-instance dedup correctness

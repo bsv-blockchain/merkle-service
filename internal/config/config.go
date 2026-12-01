@@ -586,13 +586,17 @@ type BlockConfig struct {
 	EmitExpectedStumpSet *bool `yaml:"emitExpectedStumpSet" mapstructure:"emitexpectedstumpset"`
 
 	// LateRegistrationRecovery controls late registration recovery. When on,
-	// the subtree worker stamps each registered txid's record with a mined
-	// mark (block hash, height, subtree index and a single-tx STUMP) in the
-	// same batched write that sets the post-mine TTL, re-reads the marked
-	// txids once to catch registrations that landed mid-processing, and the
-	// api-server serves a /watch that arrives after its block was processed
-	// from that mark with a STUMP and a BLOCK_PROCESSED to the registering URL
-	// only — no block reprocessing. Off unless explicitly true: the producers
+	// the subtree worker stamps a mined mark (block hash, height, subtree
+	// index and a single-tx STUMP) on the record of each txid its registration
+	// lookup found, in the same batched write that sets the post-mine TTL,
+	// re-reads the marked txids once so registrations that landed
+	// mid-processing join the subtree's regular callbacks, and the api-server
+	// serves a /watch that adds a new URL
+	// to a marked record from that mark (see package latereg) — no block
+	// reprocessing. A txid nobody had registered at lookup time carries no
+	// mark, so its first registrant, if late, still needs /reprocess. While
+	// off, regular STUMPs carry no TxIDSetHash and delivery keys are
+	// unchanged. Off unless explicitly true: the producers
 	// emit StumpInline and TxIDSetHash, which every callback-delivery replica
 	// must understand first (an older one would POST a STUMP without proof
 	// bytes), so upgrade delivery, then enable. Use
