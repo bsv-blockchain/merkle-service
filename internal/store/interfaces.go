@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"io"
 	"time"
 )
@@ -31,6 +32,11 @@ type MinedMark struct {
 	Path []byte
 }
 
+// Same reports whether two marks carry the same proof.
+func (m MinedMark) Same(o MinedMark) bool {
+	return m.BlockHash == o.BlockHash && m.SubtreeIndex == o.SubtreeIndex && bytes.Equal(m.Path, o.Path)
+}
+
 // RegistrationStore maps a txid to the set of callback (URL, token) entries
 // registered for it. Add is set-insert keyed on URL: re-registering the same
 // (txid, url) pair refreshes the token and is otherwise a no-op.
@@ -41,7 +47,13 @@ type RegistrationStore interface {
 	// registered), it calls serveLate(mark) before writing the URL and writes
 	// it only if serveLate returns nil — so a failed serve stores nothing and
 	// the client's retry is late again. serveLate's error is returned as is.
-	// A nil serveLate writes as usual. late reports a late registration.
+	// serveLate can be called more than once: if the mark changes before the
+	// URL is written (the tx was mined in another block, or the same block
+	// was processed with a different subtree layout), the new mark is served
+	// too. One such repeat call is not fatal: when a concurrent identical
+	// call has already stored the URL, a failed repeat serve is ignored and
+	// the call succeeds, since the registration exists. A nil serveLate
+	// writes as usual. late reports a late registration.
 	// A URL already on the record is not late: it is not served and it drops
 	// the mark, which may name an orphaned block (a subscriber re-watching
 	// after a reorg); the next mine stamps a fresh one.
