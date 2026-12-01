@@ -190,3 +190,18 @@ func (s *subtreeCounter) Decrement(blockHash string) (int, *storepkg.BlockProces
 	}
 	return remaining, nil, nil
 }
+
+// Remaining reads the counter without changing the count.
+func (s *subtreeCounter) Remaining(blockHash string) (int, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	q := fmt.Sprintf("SELECT remaining FROM subtree_counters WHERE block_hash = %s", s.d.placeholder(1)) //nolint:gosec // placeholder from internal function
+	var remaining int
+	if err := s.db.QueryRowContext(ctx, q, blockHash).Scan(&remaining); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	return remaining, true, nil
+}

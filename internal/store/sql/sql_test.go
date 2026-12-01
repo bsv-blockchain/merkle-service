@@ -655,6 +655,33 @@ func TestSubtreeCounter_InitAndDecrement(t *testing.T) {
 	}
 }
 
+// Remaining reads the count without changing it, and reports a missing row as
+// not found.
+func TestSubtreeCounter_Remaining(t *testing.T) {
+	db, d := newTestDB(t)
+	s := newSubtreeCounter(db, d, 600)
+
+	if _, found, err := s.Remaining("blk"); err != nil || found {
+		t.Fatalf("Remaining before Init = found %v, err %v; want false, nil", found, err)
+	}
+	if err := s.Init("blk", 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{2, 2} {
+		if got, found, err := s.Remaining("blk"); err != nil || !found || got != want {
+			t.Fatalf("Remaining = %d, found %v, err %v; want %d, true, nil", got, found, err, want)
+		}
+	}
+	for want := 1; want >= 0; want-- {
+		if _, _, err := s.Decrement("blk"); err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := s.Remaining("blk"); err != nil || !found || got != want {
+			t.Fatalf("Remaining after Decrement = %d, found %v, err %v; want %d, true, nil", got, found, err, want)
+		}
+	}
+}
+
 // TestSubtreeCounter_DecrementMissingRow verifies that Decrement returns
 // (0, storepkg.ErrCounterNotFound) — not sql.ErrNoRows, and not (0, nil) —
 // when the counter row doesn't exist. The row may legitimately be absent

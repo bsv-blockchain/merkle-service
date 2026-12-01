@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -78,6 +79,13 @@ func (r *lateRegStore) BatchMarkMined(marks map[string]store.MinedMark, ttl time
 // mined mark must carry: the same tree, exactly one txid leaf.
 func singleTxStump(t *testing.T, rawBytes []byte, blockHeight uint64, idx int, txid string) []byte {
 	t.Helper()
+	return stumpFor(t, rawBytes, blockHeight, map[int]string{idx: txid})
+}
+
+// stumpFor builds, independently of ProcessBlockSubtree, the STUMP for the
+// given leaves of the subtree.
+func stumpFor(t *testing.T, rawBytes []byte, blockHeight uint64, leavesByIndex map[int]string) []byte {
+	t.Helper()
 	nodes, err := datahub.ParseRawNodes(rawBytes)
 	if err != nil {
 		t.Fatalf("ParseRawNodes: %v", err)
@@ -94,9 +102,9 @@ func singleTxStump(t *testing.T, rawBytes []byte, blockHeight uint64, idx int, t
 	for i := range *mts {
 		internal[i] = (*mts)[i][:]
 	}
-	s := stump.Build(blockHeight, leaves, internal, map[int]string{idx: txid})
+	s := stump.Build(blockHeight, leaves, internal, leavesByIndex)
 	if s == nil {
-		t.Fatalf("stump.Build returned nil for index %d", idx)
+		t.Fatalf("stump.Build returned nil for %v", leavesByIndex)
 	}
 	return s.Encode()
 }
@@ -154,6 +162,7 @@ const (
 	lateURLA = "https://arcade-a.example/cb"
 	lateURLB = "https://arcade-b.example/cb"
 	lateURLC = "https://arcade-c.example/cb"
+	lateTokA = "tok-a"
 )
 
 // TestProcessBlockSubtree_MarksRegisteredTxidsMined: with recovery on, every
@@ -162,8 +171,8 @@ const (
 func TestProcessBlockSubtree_MarksRegisteredTxidsMined(t *testing.T) {
 	f := newLateFixture(t)
 	regStore := &lateRegStore{byTxID: map[string][]store.CallbackEntry{
-		f.txids[1]: {{URL: lateURLA, Token: "tok-a"}},
-		f.txids[5]: {{URL: lateURLA, Token: "tok-a"}, {URL: lateURLB, Token: "tok-b"}},
+		f.txids[1]: {{URL: lateURLA, Token: lateTokA}},
+		f.txids[5]: {{URL: lateURLA, Token: lateTokA}, {URL: lateURLB, Token: "tok-b"}},
 	}}
 
 	result := f.process(t, regStore, true, "")
@@ -192,25 +201,31 @@ func TestProcessBlockSubtree_MarksRegisteredTxidsMined(t *testing.T) {
 			t.Errorf("mark path for leaf %d differs from a single-tx STUMP built independently", idx)
 		}
 	}
-	if len(result.LateRegistrations) != 0 {
-		t.Errorf("no registration landed during processing, got %+v", result.LateRegistrations)
+	if result.LateRegistrations != 0 {
+		t.Errorf("no registration landed during processing, got %d", result.LateRegistrations)
 	}
 }
 
-// TestProcessBlockSubtree_ReReadFindsRegistrationThatLandedDuringProcessing:
-// a URL that registered after the lookup and before the mark write is
-// returned as a LateRegistration carrying that txid's mark; URLs already in
-// the callback groups are not repeated.
-func TestProcessBlockSubtree_ReReadFindsRegistrationThatLandedDuringProcessing(t *testing.T) {
+// TestProcessBlockSubtree_ReReadFoldsRegistrationsThatLandedDuringProcessing:
+// registrations that landed after the lookup and before the mark write join
+// the subtree's regular callback groups. A URL new to the subtree (C) gets a
+// group, a STUMP and its token from the re-read; a URL that already had a
+// group (A) gets its STUMP rebuilt over all of its txids, so the worker sends
+// it one STUMP for the subtree, and keeps the token the lookup chose — the
+// late entry carries a stale one; a pair the lookup already saw is not
+// counted again.
+func TestProcessBlockSubtree_ReReadFoldsRegistrationsThatLandedDuringProcessing(t *testing.T) {
 	f := newLateFixture(t)
 	regStore := &lateRegStore{
 		byTxID: map[string][]store.CallbackEntry{
-			f.txids[1]: {{URL: lateURLA, Token: "tok-a"}},
-			f.txids[5]: {{URL: lateURLA, Token: "tok-a"}},
+			f.txids[1]: {{URL: lateURLA, Token: lateTokA}},
+			f.txids[3]: {{URL: lateURLB, Token: "tok-b"}},
+			f.txids[5]: {{URL: lateURLA, Token: lateTokA}},
 		},
 		lateExtra: map[string][]store.CallbackEntry{
 			f.txids[1]: {{URL: lateURLC, Token: "tok-c"}},
-			f.txids[5]: {{URL: lateURLA, Token: "tok-a"}}, // already served — must not repeat
+			f.txids[3]: {{URL: lateURLA, Token: "tok-a-revoked"}},
+			f.txids[5]: {{URL: lateURLA, Token: lateTokA}}, // seen by the lookup — must not repeat
 		},
 	}
 
@@ -218,15 +233,35 @@ func TestProcessBlockSubtree_ReReadFindsRegistrationThatLandedDuringProcessing(t
 	if regStore.gets != 2 {
 		t.Fatalf("BatchGet called %d times, want 2 (lookup + post-mark re-read)", regStore.gets)
 	}
-	if len(result.LateRegistrations) != 1 {
-		t.Fatalf("LateRegistrations = %+v, want exactly the URL that landed mid-processing", result.LateRegistrations)
+	if result.LateRegistrations != 2 {
+		t.Fatalf("LateRegistrations = %d, want 2 (C for leaf 1, A for leaf 3)", result.LateRegistrations)
 	}
-	late := result.LateRegistrations[0]
-	if late.URL != lateURLC || late.Token != "tok-c" || late.TxID != f.txids[1] {
-		t.Errorf("late registration = %s/%s for %s, want %s/tok-c for %s", late.URL, late.Token, late.TxID, lateURLC, f.txids[1])
+	sorted := func(txids []string) []string {
+		out := slices.Clone(txids)
+		slices.Sort(out)
+		return out
 	}
-	if want := regStore.marked[f.txids[1]]; !bytes.Equal(late.Mark.Path, want.Path) || late.Mark.BlockHash != want.BlockHash {
-		t.Errorf("late registration carries a different mark than the one written for its txid")
+	wantA := sorted([]string{f.txids[1], f.txids[3], f.txids[5]})
+	if got := sorted(result.CallbackGroups[lateURLA]); !slices.Equal(got, wantA) {
+		t.Errorf("group A = %v, want leaves 1, 3 and 5", got)
+	}
+	if got := result.CallbackTokens[lateURLA]; got != lateTokA {
+		t.Errorf("token for A = %q, want %q (folding must not replace the token of a URL that already had a group)", got, lateTokA)
+	}
+	if got := result.CallbackGroups[lateURLC]; !slices.Equal(got, []string{f.txids[1]}) || result.CallbackTokens[lateURLC] != "tok-c" {
+		t.Errorf("group C = %v (token %q), want leaf 1 with tok-c", got, result.CallbackTokens[lateURLC])
+	}
+	if got := result.CallbackGroups[lateURLB]; !slices.Equal(got, []string{f.txids[3]}) {
+		t.Errorf("group B = %v, want leaf 3 only", got)
+	}
+	for url, leaves := range map[string]map[int]string{
+		lateURLA: {1: f.txids[1], 3: f.txids[3], 5: f.txids[5]},
+		lateURLB: {3: f.txids[3]},
+		lateURLC: {1: f.txids[1]},
+	} {
+		if !bytes.Equal(result.Stumps[url], stumpFor(t, f.rawBytes, 42, leaves)) {
+			t.Errorf("STUMP for %s differs from one built independently over %v", url, leaves)
+		}
 	}
 }
 
@@ -246,8 +281,8 @@ func TestProcessBlockSubtree_RecoveryOffKeepsTTLOnlyPath(t *testing.T) {
 	if regStore.marked != nil {
 		t.Errorf("marks written with recovery off: %+v", regStore.marked)
 	}
-	if regStore.gets != 1 || len(result.LateRegistrations) != 0 {
-		t.Errorf("re-read ran with recovery off (gets=%d, late=%+v)", regStore.gets, result.LateRegistrations)
+	if regStore.gets != 1 || result.LateRegistrations != 0 {
+		t.Errorf("re-read ran with recovery off (gets=%d, late=%d)", regStore.gets, result.LateRegistrations)
 	}
 }
 
@@ -268,8 +303,8 @@ func TestProcessBlockSubtree_ReprocessKeepsTTLOnlyPath(t *testing.T) {
 	if regStore.ttlCalls != 1 {
 		t.Errorf("BatchUpdateTTL called %d times on reprocess, want 1", regStore.ttlCalls)
 	}
-	if regStore.gets != 1 || len(result.LateRegistrations) != 0 {
-		t.Errorf("reprocess must not re-read for other URLs (gets=%d, late=%+v)", regStore.gets, result.LateRegistrations)
+	if regStore.gets != 1 || result.LateRegistrations != 0 {
+		t.Errorf("reprocess must not re-read for other URLs (gets=%d, late=%d)", regStore.gets, result.LateRegistrations)
 	}
 }
 
@@ -294,74 +329,109 @@ func TestProcessBlockSubtree_ReReadFailureIsAnError(t *testing.T) {
 	}
 }
 
-// TestPublishLateRegistrations_EmitsStumpAndBlockProcessed: each late
-// registration is served with its STUMP inline and a BLOCK_PROCESSED naming
-// its subtree, both bypassing delivery-side dedup.
-func TestPublishLateRegistrations_EmitsStumpAndBlockProcessed(t *testing.T) {
-	cbMock := &callbackFailingProducer{}
-	s := &SubtreeWorkerService{}
-	s.InitBase("subtree-worker-test")
-	s.Logger = testLogger()
-	s.callbackProducer = kafka.NewTestProducer(cbMock, "callback-test", s.Logger)
+// memExpectedStump is an ExpectedStumpStore that keeps what it is given.
+type memExpectedStump struct {
+	mu    sync.Mutex
+	byURL map[string][]int
+}
 
-	mark := store.MinedMark{BlockHash: "blk-late", BlockHeight: 42, SubtreeIndex: 7, Path: []byte{0x0a, 0x0b, 0x0c}}
-	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-late", BlockHeight: 42, SubtreeIndex: 7}
-	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{TxID: "tx-late", URL: lateURLC, Token: "tok-c", Mark: mark}})
-	if err != nil {
-		t.Fatalf("publishLateRegistrations: %v", err)
+func (m *memExpectedStump) AddSubtreeIndex(_ string, idx int, urls []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.byURL == nil {
+		m.byURL = map[string][]int{}
 	}
+	for _, u := range urls {
+		if !slices.Contains(m.byURL[u], idx) {
+			m.byURL[u] = append(m.byURL[u], idx)
+		}
+	}
+	return nil
+}
 
-	cbMock.mu.Lock()
-	msgs := append([]capturedMessage(nil), cbMock.messages...)
-	cbMock.mu.Unlock()
-	if len(msgs) != 2 {
-		t.Fatalf("published %d messages, want 2", len(msgs))
-	}
-	var sawStump, sawProcessed bool
-	for _, m := range msgs {
+func (m *memExpectedStump) GetSubtreeIndices(_, url string) ([]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := slices.Clone(m.byURL[url])
+	slices.Sort(out)
+	return out, nil
+}
+
+func decodeCallbacks(t *testing.T, p *callbackFailingProducer) []*kafka.CallbackTopicMessage {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*kafka.CallbackTopicMessage, 0, len(p.messages))
+	for _, m := range p.messages {
 		decoded, err := kafka.DecodeCallbackTopicMessage(m.Value)
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if decoded.CallbackURL != lateURLC || decoded.CallbackToken != "tok-c" || !decoded.BypassDedup || decoded.BlockHash != "blk-late" ||
-			decoded.TxIDSetHash != kafka.TxIDSetHash([]string{"tx-late"}) {
-			t.Errorf("message %+v: wrong URL/token/dedup/block", decoded)
-		}
-		switch decoded.Type {
-		case kafka.CallbackStump:
-			sawStump = true
-			if !bytes.Equal(decoded.StumpInline, mark.Path) || decoded.SubtreeIndex != 7 || decoded.StumpRef != "" {
-				t.Errorf("STUMP message = %+v, want inline path at subtree 7 and no ref", decoded)
-			}
-		case kafka.CallbackBlockProcessed:
-			sawProcessed = true
-			if len(decoded.ExpectedSubtreeIndices) != 1 || decoded.ExpectedSubtreeIndices[0] != 7 {
-				t.Errorf("BLOCK_PROCESSED expected set = %v, want [7]", decoded.ExpectedSubtreeIndices)
-			}
-		case kafka.CallbackSeenOnNetwork, kafka.CallbackSeenMultipleNodes:
-			t.Errorf("unexpected SEEN message type %q", decoded.Type)
-		default:
-			t.Errorf("unexpected message type %q", decoded.Type)
-		}
+		out = append(out, decoded)
 	}
-	if !sawStump || !sawProcessed {
-		t.Errorf("want one STUMP and one BLOCK_PROCESSED, got stump=%v processed=%v", sawStump, sawProcessed)
-	}
+	return out
 }
 
-// TestPublishLateRegistrations_PublishFailureIsAnError: the worker re-drives
-// on a publish failure, so it must surface.
-func TestPublishLateRegistrations_PublishFailureIsAnError(t *testing.T) {
-	cbMock := &callbackFailingProducer{failAll: true, failErr: errMockLatePublish}
-	s := &SubtreeWorkerService{}
-	s.InitBase("subtree-worker-test")
-	s.Logger = testLogger()
-	s.callbackProducer = kafka.NewTestProducer(cbMock, "callback-test", s.Logger)
+// TestHandleMessage_RaceWindowRegistration_JoinsTheSubtreesRegularCallbacks:
+// URL C registers one of the subtree's txids while the subtree is being
+// processed. The worker serves C like any registrant of the subtree: one
+// regular STUMP, its URL in the subtree's expected-STUMP set, and the block's
+// own BLOCK_PROCESSED — the only one C receives — naming the subtree.
+func TestHandleMessage_RaceWindowRegistration_JoinsTheSubtreesRegularCallbacks(t *testing.T) {
+	const blockHash = "blk-race"
+	f := newLateFixture(t)
+	cbMock := &callbackFailingProducer{}
+	counter := newCountingSubtreeCounter()
+	_ = counter.Init(blockHash, 1, nil)
 
-	wm := &kafka.SubtreeWorkMessage{BlockHash: "blk-late"}
-	err := s.publishLateRegistrations(context.Background(), wm, []LateRegistration{{TxID: "tx-late", URL: lateURLC, Mark: store.MinedMark{BlockHash: "blk-late", Path: []byte{1}}}})
-	if err == nil {
-		t.Fatal("expected an error when the callback publish fails")
+	svc := newWorkerForHandleMessage(t, cbMock, &callbackFailingProducer{}, &callbackFailingProducer{}, &stubStumpStore{}, counter, 5)
+	on := true
+	svc.blockCfg.PostMineTTLSec = 1800
+	svc.blockCfg.LateRegistrationRecovery = &on
+	svc.regStore = &lateRegStore{
+		byTxID:    map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLA, Token: lateTokA}}},
+		lateExtra: map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLC, Token: "tok-c"}}},
+	}
+	expected := &memExpectedStump{}
+	svc.expectedStumps = expected
+	svc.urlRegistry = &fakeURLRegistry{
+		urls:   []string{lateURLA, lateURLC},
+		tokens: map[string]string{lateURLA: lateTokA, lateURLC: "tok-c"},
+	}
+
+	value := makeWorkMessageBytes(t, blockHash, f.subtreeHash, f.server.URL, 0)
+	if err := svc.handleMessage(context.Background(), &kafka.Message{Value: value}); err != nil {
+		t.Fatalf("handleMessage: %v", err)
+	}
+
+	for _, url := range []string{lateURLA, lateURLC} {
+		if got, _ := expected.GetSubtreeIndices(blockHash, url); !slices.Equal(got, []int{0}) {
+			t.Errorf("expected-STUMP set for %s = %v, want [0]", url, got)
+		}
+	}
+	var stumpsC, processedC []*kafka.CallbackTopicMessage
+	for _, m := range decodeCallbacks(t, cbMock) {
+		if m.CallbackURL != lateURLC {
+			continue
+		}
+		switch m.Type {
+		case kafka.CallbackStump:
+			stumpsC = append(stumpsC, m)
+		case kafka.CallbackBlockProcessed:
+			processedC = append(processedC, m)
+		case kafka.CallbackSeenOnNetwork, kafka.CallbackSeenMultipleNodes:
+			t.Errorf("unexpected SEEN message for the late URL: %+v", m)
+		}
+	}
+	if len(stumpsC) != 1 || stumpsC[0].StumpRef == "" || len(stumpsC[0].StumpInline) != 0 || stumpsC[0].BypassDedup ||
+		stumpsC[0].TxIDSetHash != kafka.TxIDSetHash([]string{f.txids[1]}) || stumpsC[0].CallbackToken != "tok-c" {
+		t.Fatalf("STUMPs for the late URL = %+v, want one regular STUMP for its txid", stumpsC)
+	}
+	if len(processedC) != 1 {
+		t.Fatalf("late URL received %d BLOCK_PROCESSED, want exactly the block's own", len(processedC))
+	}
+	if bp := processedC[0]; bp.BypassDedup || bp.TxIDSetHash != "" || !slices.Equal(bp.ExpectedSubtreeIndices, []int{0}) {
+		t.Errorf("BLOCK_PROCESSED for the late URL = %+v, want the block-level message naming subtree 0", bp)
 	}
 }
 
@@ -369,7 +439,4 @@ type lateMockError string
 
 func (e lateMockError) Error() string { return string(e) }
 
-var (
-	errMockLatePublish = lateMockError("kafka unavailable")
-	errLateGet         = lateMockError("registration store unavailable")
-)
+var errLateGet = lateMockError("registration store unavailable")

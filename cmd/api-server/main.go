@@ -95,8 +95,16 @@ func main() {
 		log.Fatal("failed to create callback producer: ", err)
 	}
 	defer func() { _ = callbackProducer.Close() }()
+	// The expected-STUMP set is recorded and attached only while
+	// block.emitExpectedStumpSet is on; late registrations follow that switch.
+	var lateExpectedStumps store.ExpectedStumpStore
+	if cfg.Block.EmitExpectedStumpSetEnabled() {
+		lateExpectedStumps = registry.ExpectedStump
+	}
 	server.SetLateRegistrationDeps(&api.LateRegistrationDeps{
 		CallbackProducer: callbackProducer,
+		ExpectedStumps:   lateExpectedStumps,
+		SubtreeCounter:   registry.SubtreeCounter,
 		Enabled:          cfg.Block.LateRegistrationRecoveryEnabled(),
 	})
 

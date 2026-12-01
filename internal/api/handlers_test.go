@@ -26,6 +26,18 @@ type fakeRegStore struct {
 	// before storing, like the real stores.
 	mark  store.MinedMark
 	mined bool
+	// storeErr fails the write that follows a successful serve — e.g. the
+	// callback cap reached meanwhile.
+	storeErr error
+	// movedTo, when set, is a second mark served before the write: the block
+	// path re-stamped the record while the first serve was in progress.
+	movedTo *store.MinedMark
+	// storedMeanwhile models a concurrent identical /watch that stored the
+	// URL before the second serve: like the real stores, a failure of that
+	// repeat serve is then not an error.
+	storedMeanwhile bool
+	// beforeStore, when set, runs after the serve and before the write.
+	beforeStore func()
 }
 
 func (f *fakeRegStore) AddServingLate(txid, url, token string, serveLate func(store.MinedMark) error) (bool, error) {
@@ -36,6 +48,17 @@ func (f *fakeRegStore) AddServingLate(txid, url, token string, serveLate func(st
 		if err := serveLate(f.mark); err != nil {
 			return false, err
 		}
+		if f.movedTo != nil {
+			if err := serveLate(*f.movedTo); err != nil && !f.storedMeanwhile {
+				return false, err
+			}
+		}
+	}
+	if f.beforeStore != nil {
+		f.beforeStore()
+	}
+	if f.storeErr != nil {
+		return false, f.storeErr
 	}
 	return f.mined, f.Add(txid, url, token)
 }

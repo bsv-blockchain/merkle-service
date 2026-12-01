@@ -91,8 +91,16 @@ func main() {
 		log.Fatal("failed to create api callback producer: ", err)
 	}
 	defer func() { _ = apiCallbackProducer.Close() }()
+	// The expected-STUMP set is recorded and attached only while
+	// block.emitExpectedStumpSet is on; late registrations follow that switch.
+	var lateExpectedStumps store.ExpectedStumpStore
+	if cfg.Block.EmitExpectedStumpSetEnabled() {
+		lateExpectedStumps = registry.ExpectedStump
+	}
 	apiServer.SetLateRegistrationDeps(&api.LateRegistrationDeps{
 		CallbackProducer: apiCallbackProducer,
+		ExpectedStumps:   lateExpectedStumps,
+		SubtreeCounter:   registry.SubtreeCounter,
 		Enabled:          cfg.Block.LateRegistrationRecoveryEnabled(),
 	})
 	p2pClient := p2p.NewClient(
