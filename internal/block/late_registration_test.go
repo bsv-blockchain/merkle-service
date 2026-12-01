@@ -435,6 +435,44 @@ func TestHandleMessage_RaceWindowRegistration_JoinsTheSubtreesRegularCallbacks(t
 	}
 }
 
+// TestPublishSubtreeCallbacks_SetHashFollowsTheSwitch: a regular STUMP carries
+// txidSetHash — which the delivery service appends to its dedup key and
+// X-Idempotency-Key — only while late registration recovery is on. With it
+// off the message is byte-for-byte what it was before the feature, so an
+// upgrade changes no delivery key.
+func TestPublishSubtreeCallbacks_SetHashFollowsTheSwitch(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		cbMock := &callbackFailingProducer{}
+		s := &SubtreeWorkerService{stumpStore: &stubStumpStore{}}
+		s.InitBase("subtree-worker-test")
+		s.Logger = testLogger()
+		s.callbackProducer = kafka.NewTestProducer(cbMock, "callback-test", s.Logger)
+		s.blockCfg.LateRegistrationRecovery = &on
+
+		res := &SubtreeResult{
+			Stumps:         map[string][]byte{lateURLA: {0x01}},
+			CallbackGroups: map[string][]string{lateURLA: {"tx1", "tx2"}},
+		}
+		if err := s.publishSubtreeCallbacks(context.Background(), &kafka.SubtreeWorkMessage{BlockHash: "blk", BlockHeight: 10}, res); err != nil {
+			t.Fatalf("recovery=%v: publishSubtreeCallbacks: %v", on, err)
+		}
+		msgs := decodeCallbacks(t, cbMock)
+		if len(msgs) != 1 {
+			t.Fatalf("recovery=%v: published %d messages, want 1", on, len(msgs))
+		}
+		want := ""
+		if on {
+			want = kafka.TxIDSetHash([]string{"tx1", "tx2"})
+		}
+		if msgs[0].TxIDSetHash != want {
+			t.Errorf("recovery=%v: txidSetHash = %q, want %q", on, msgs[0].TxIDSetHash, want)
+		}
+		if raw := cbMock.messages[0].Value; !on && bytes.Contains(raw, []byte("txidSetHash")) {
+			t.Errorf("recovery off: payload carries a txidSetHash key: %s", raw)
+		}
+	}
+}
+
 type lateMockError string
 
 func (e lateMockError) Error() string { return string(e) }
