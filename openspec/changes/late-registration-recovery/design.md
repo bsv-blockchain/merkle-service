@@ -17,17 +17,20 @@ memory. And `/watch`'s `Add` reads the record (CAS loop) before writing.
 
 **Goals:**
 
-- Serve a late registration with the same STUMP + BLOCK_PROCESSED pair it
-  would have received in time, at a cost independent of block size.
-- Zero additional round trips on the block path; zero on `/watch`.
-- No change required in arcade: the pair to a single URL is the shape
-  `/reprocess` already delivers.
+- Serve a late registration with the STUMP and BLOCK_PROCESSED it would have
+  received in time, at a cost independent of block size.
+- No additional write round trip on the block path (one extra BatchGet per
+  subtree for the re-read in 5), and no additional round trip on a `/watch`
+  that is not late.
+- No change required in arcade: a STUMP and a BLOCK_PROCESSED to a single URL
+  are the shapes `/reprocess` already delivers.
 - Close the race between the registration lookup and the mark write.
 
 **Non-Goals:**
 
-- Serving txids nobody registered before the block (there is no record to
-  carry a mark). `/reprocess` remains for those.
+- Serving txids nobody had registered when their subtree was looked up (marks
+  are written only on records the lookup found, so a txid whose first
+  registrant arrives late carries none). `/reprocess` remains for those.
 - Serving beyond the post-mine TTL (the mark lives on the record).
 - Replacing `/reprocess` for reorg recovery or the watchdog.
 
@@ -59,32 +62,113 @@ mark means the record simply carries none.
 
 `AddServingLate` uses what the CAS loop's `Get` already fetched (four extra
 bins on the same read) to tell a late registration, and calls the caller's
-`serveLate(mark)` between that `Get` and the `Put` (SQL: inside the
-transaction, before the URL insert), writing only if it succeeded. A CAS retry
+`serveLate(mark)` between that `Get` and the `Put` (SQL: between two
+transactions, see 6), writing only if it succeeded. A retry of the write
 does not serve the same proof twice. `Add` keeps its signature and delegates, so every other
 caller and both backends are unchanged except for the new method.
 
-### 4. STUMP inline on the callback topic; BypassDedup on both messages
+### 4. STUMP inline on the callback topic; BypassDedup on the late messages
 
 `CallbackTopicMessage.StumpInline` carries the path; callback-delivery uses it
-when non-empty and otherwise falls back to `StumpRef`. Both the STUMP and the
-BLOCK_PROCESSED set `BypassDedup`, as `/reprocess` output does: the URL may
-already hold this block's dedup keys from other txids, and the
-`(block, subtree, URL, type)` key would otherwise swallow the late pair.
-The BLOCK_PROCESSED carries `expectedSubtreeIndices = [subtreeIndex]` and no
-block enrichment (the api-server has no block metadata); the consumer falls
-back to a datahub exactly as for a producer that could not build it. STUMP and
-BLOCK_PROCESSED partition on different keys, so ordering between them is not
-guaranteed — the consumer already tolerates BLOCK_PROCESSED-before-STUMP via
-the expected set.
+when non-empty and otherwise falls back to `StumpRef`. The late STUMP and the
+late BLOCK_PROCESSED set `BypassDedup`, as `/reprocess` output does: the URL
+may already hold this block's dedup keys from other txids, and the
+`(block, subtree, URL, type)` key would otherwise swallow them. A late
+BLOCK_PROCESSED carries no block enrichment (the api-server has no block
+metadata); the consumer falls back to a datahub exactly as for a producer that
+could not build it. STUMP and BLOCK_PROCESSED partition on different keys, so
+ordering between them is not guaranteed.
+
+### 4a. No BLOCK_PROCESSED for a late registration ahead of the block's own
+
+`expectedSubtreeIndices` is the set of subtrees that produced a STUMP for a
+URL in a block, and a subscriber may finalize the block once it holds them
+all. A BLOCK_PROCESSED that names only the late subtree, sent while other
+subtrees of the block are still being processed, announces a set smaller than
+the URL's real one. So a late registration gets a BLOCK_PROCESSED of its own
+only when the block's last subtree has been counted:
+
+- **Race window (subtree worker).** Nothing has been published when the
+  re-read in 5 runs, so the registrations it finds are folded into the
+  subtree's regular callback groups. No late message is produced on this path.
+- **`/watch`.** Before the registration is stored, send the inline STUMP
+  only (`latereg.PublishStump`). After it is stored (`latereg.Complete`): read
+  the block's subtree counter (`SubtreeCounterStore.Remaining`, which does not
+  change the count). Above zero, add the subtree index to the URL's
+  expected-STUMP set and read the counter again; if it is still above zero,
+  the block's BLOCK_PROCESSED is still to come and reads the set after the
+  add, so nothing more is sent. Otherwise (drained — also during the add —
+  or gone) the URL gets a BLOCK_PROCESSED naming the indices recorded for it
+  in that block and the mark's. For a block that is done nothing is added to
+  the set: the message names the subtree itself, and an entry would stay
+  behind for a later `/reprocess` to inherit — possibly under another
+  subtree layout, where no STUMP could ever satisfy it.
+
+Everything that names the subtree for the URL — the expected-STUMP entry and
+the BLOCK_PROCESSED — comes after the registration is stored. A subscriber
+told to expect a subtree keeps waiting for its STUMP, and only a stored
+registration lets a `/reprocess` regenerate one. An index or a
+BLOCK_PROCESSED sent for a registration that is then refused (the callback
+cap, a store error) could leave the subscriber unable to finalize the block,
+its on-time txids included. The STUMP alone promises nothing, so it is the
+one thing sent before the write, which keeps a failed publish from storing
+anything (see 6).
+
+The price is that a failure after the write cannot be retried by the caller:
+a second `/watch` from the same URL is no longer late. `/watch` then answers
+200, logs the incomplete hand-over and counts it as `publish_failed`; a
+subscriber that received the STUMP builds on the next BLOCK_PROCESSED it
+receives for the block. For the same reason the step after the write is not
+canceled when the caller disconnects. It runs at most once per block the
+request queued a STUMP for: the mark can change during the publish (see 6),
+and a mark in another block needs its own hand-over, while a mark in the same
+block — teranode partitions a legacy block by the receiving node's setting,
+so one block can be processed under two subtree layouts — replaces the
+earlier one, whose index a `/reprocess` under the current layout could not
+regenerate (if the replacement's STUMP could not be queued, that block gets
+no hand-over from this request). If the
+counter or the URL's recorded subtrees cannot be read, no BLOCK_PROCESSED is
+sent: one naming the mark's subtree alone could let the subscriber finalize
+the block without the others. With `block.emitExpectedStumpSet` off nothing is recorded or
+read, the block's BLOCK_PROCESSED cannot name the subtree, and `/watch`
+always sends the BLOCK_PROCESSED naming the mark's subtree after the write.
+
+Limits of the hand-over to the block's BLOCK_PROCESSED:
+
+- A counter that is gone reads as "done". A block that stalled for longer
+  than the counter's TTL has lost its counter too and is not told apart; it
+  needs `/reprocess` either way, but a late registration served in that state
+  gets a BLOCK_PROCESSED naming only what was recorded so far.
+- The block's BLOCK_PROCESSED goes to the URLs in the callback URL registry,
+  where `/watch` lists a URL only after storing its registration, and it is
+  subject to the delivery dedup check. A URL that is not in the registry when
+  the block finishes, or one that already received a BLOCK_PROCESSED for the
+  block from a `/reprocess`, gets the STUMP without a BLOCK_PROCESSED — for
+  the late txid, the outcome without this change.
+- Two overlapping `/watch` calls for the same txid and URL (a client retry
+  racing its original): if one of them read the record before the other
+  stored the URL and then fails to queue its STUMP, it answers 503 and its
+  retry arrives as a re-watch, which drops the mark. The URL was served by
+  the other call; later new URLs are not served from the mark until the next
+  mine (the pre-change behavior).
+- A subscriber judges completeness per subtree index. A late STUMP for a
+  subtree in which the URL also has a regular STUMP that has not been
+  delivered yet can therefore stand in for it when the BLOCK_PROCESSED
+  arrives, and a late STUMP that arrives after a BLOCK_PROCESSED naming an
+  index the subscriber already holds is stored without a new build.
 
 ### 5. One post-write re-read closes the race
 
 A `/watch` that lands after the subtree's registration lookup and before the
 mark write is in neither the callback groups nor the `/watch` recovery (its
 `Add` saw no mark). After writing the marks the worker re-reads the marked
-txids (a small BatchGet) and serves any URL the groups did not cover with the
-same pair. A `/watch` that lands after the mark write is served by `/watch`
+txids (a small BatchGet) and folds any URL the groups did not cover into
+them: that URL's STUMP for the subtree is built (or rebuilt) over all of its
+txids, and it is served like any other registrant of the subtree — regular
+STUMP, expected-STUMP set, the block's BLOCK_PROCESSED. A URL that already
+had a group keeps the token the lookup chose for it. (A `/watch` that lands
+between the mark write and the re-read is served from the mark and folded as
+well, so that URL can receive the inline STUMP and the regular one.) A `/watch` that lands after the mark write is served by `/watch`
 itself. The re-read is skipped on `/reprocess`, which is scoped to one URL.
 
 ### 6. Late means a new URL; only a late Add keeps the TTL
@@ -98,20 +182,37 @@ re-watch also drops the mark, since it may name the orphaned block; the next
 mine stamps a fresh one. A later new URL is then not served until that mine,
 which is the pre-change behavior.
 
-Because a URL already present is not late, a failed publish must not leave
-the URL behind, so the pair is published before the URL is written: if the
+Because a URL already present is not late, a failed serve must not leave the
+URL behind, so the late STUMP is published before the URL is written: if that
 publish fails nothing is stored and `/watch` answers 503, and the client's
-retry is late again. On Aerospike a CAS retry serves again only if the mark
-changed in between — another block (a re-mine), or the same block split into
-subtrees differently — since that block path ran before this URL was written
-and so did not serve it; on SQL the parent-row lock makes the
-block path wait for the commit and serve the URL from its re-read. (An undo
-after the write was tried and dropped: a
-concurrent /watch by the same URL could make the undo delete a registration
-it no longer owned.) If the publish succeeds but the write fails, `/watch`
-answers 500 and the retry publishes the pair again; both messages bypass
-dedup, so the subscriber sees a duplicate it already handles idempotently.
-On Postgres the publish runs under the parent-row lock for that one txid.
+retry is late again. `/watch` waits at most 4 s for it (and again for the
+hand-over after the write), so a broker that does not answer cannot hold the
+request open; a publish that still lands after that is the "served but not
+stored" case below.
+
+On Aerospike the serve runs between the CAS loop's `Get` and `Put`. On SQL it
+runs between two transactions: the one that reads the mark ends without
+writing, and a second one re-checks the row and inserts the URL. No row lock
+(on SQLite, the global write lock) is held across the Kafka publish, and the
+publish cannot outlive the transaction that stores the URL. On both backends
+the write that follows a serve re-reads the record and serves again only if
+the mark changed in between — another block (a re-mine), or the same block
+split into subtrees differently — since that block path ran before this URL
+was written and so did not serve it. If it finds the URL already stored (an
+identical `/watch` ran concurrently), it keeps the mark and the TTL — this
+call is the late registration, not a re-watch — and still serves a mark that
+changed in between, so the caller ends with the mark that is current. If
+that repeat serve fails the call succeeds all the same: the registration
+exists, and an error would send the caller back as a re-watch. (An undo after the write was tried and
+dropped: a concurrent /watch by the same URL could make the undo delete a
+registration it no longer owned.)
+
+If the STUMP is published but the write fails, `/watch` answers 500 and the
+retry publishes it again; the late messages bypass dedup, so the subscriber
+sees a duplicate it already handles idempotently. The same holds when another
+subscriber takes the last `registry.maxCallbacksPerTxID` slot during the
+publish: `/watch` answers 429 although the STUMP was queued. A record already
+at the cap is refused before anything is published.
 
 `Add`'s update path writes `Expiration 0`, which Aerospike reads as "namespace
 default-ttl"; the shipped `aerospike.conf` sets `default-ttl 0`, never expire.
@@ -132,7 +233,9 @@ but one switch is simpler to operate. Default false: the producers emit
 understand first (an older one would POST a STUMP without proof bytes and key
 dedup the old way), so the rollout order is callback-delivery, then enable the
 flag on api-server and subtree-worker. The all-in-one binary upgrades
-atomically and can enable it at once.
+atomically and can enable it at once. With the flag off nothing changes on the
+wire: regular STUMPs carry no `txidSetHash`, so delivery dedup keys and
+`X-Idempotency-Key` are what they were before this change.
 
 ## Risks / Trade-offs
 
@@ -151,21 +254,23 @@ Delivery-side dedup keyed STUMPs on (block, subtree, URL, type) and
 BLOCK_PROCESSED on (block, URL, type). A late callback bypassed the check but
 still recorded that key, so if it was delivered before the regular callback
 to the same URL the regular one was dropped — and a re-driven work item that
-picked up a new registrant lost it the same way. STUMP and BLOCK_PROCESSED
-now carry `txidSetHash`, the order-independent hash of the registrant txids
-they serve, and the delivery service appends it to the key: late callbacks
-(set = one txid) and regular callbacks (set = every registrant at lookup)
-never collide, identical retries still dedup, and a retry whose set grew is
+picked up a new registrant lost it the same way. Late callbacks, and regular
+STUMPs while the flag is on, now carry `txidSetHash`, the order-independent
+hash of the registrant txids they serve, and the delivery service appends it
+to the key: late callbacks (set = one txid) and regular callbacks (set = the
+URL's registrant txids at lookup) share a key only when they serve the same
+txid set, identical retries still dedup, and a retry whose set grew is
 delivered.
 
 With retries safe, a failed post-mark re-read fails the work item instead of
-being logged, and `/watch` answers 503 when the recovery pair cannot be
-queued (arcade retries non-permanent failures; `Add` is idempotent).
+being logged, and `/watch` answers 503 when a late registration's STUMP
+cannot be queued (arcade retries non-permanent failures; `Add` is
+idempotent).
 `/reprocess` no longer writes marks: a one-URL re-emit must not overwrite a
 live mark with a block that lost a reorg. On Postgres the mark is read under
 `SELECT ... FOR UPDATE` so a worker's mark write cannot slip between the mark
-read and the URL insert, and marks are written set-wise in chunks rather than
-one row per round trip.
+read and the URL insert of one transaction, and marks are written set-wise in
+chunks rather than one row per round trip.
 
 The mark write itself stays best-effort, like the TTL write it rides on:
 failing the work item on a mark-write error would turn a store

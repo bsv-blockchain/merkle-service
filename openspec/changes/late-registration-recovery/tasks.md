@@ -23,13 +23,14 @@
 
 - [x] 3.1 `CallbackTopicMessage.StumpInline` (omitempty)
 - [x] 3.2 callback-delivery prefers `StumpInline` over `StumpRef`
-- [x] 3.3 `internal/latereg`: `Messages` / `Publish` build the STUMP +
-      BLOCK_PROCESSED pair (`BypassDedup`, `expectedSubtreeIndices=[idx]`)
+- [x] 3.3 `internal/latereg`: `PublishStump` and `Complete` build the late
+      STUMP and BLOCK_PROCESSED (`BypassDedup`; see 7.1 for the expected set)
 
 ## 4. API and wiring
 
-- [x] 4.1 `handleWatch` uses `AddServingLate`; publishes the pair when a
-      mark is present and recovery is on; 503 when the pair cannot be queued
+- [x] 4.1 `handleWatch` uses `AddServingLate`; when a mark is present and
+      recovery is on it publishes the STUMP before the write (503 when it
+      cannot be queued) and completes the hand-over after it (see 7.1)
 - [x] 4.2 `Server.SetLateRegistrationDeps`; callback producer in
       `cmd/api-server` and `cmd/merkle-service`
 - [x] 4.3 `block.lateRegistrationRecovery` (default false, env
@@ -60,6 +61,34 @@
 - [x] 6.7 store: a URL already on the record is not late (not served),
       drops the mark, and on Aerospike re-arms the record
       as before; SQLite, Aerospike and Postgres tests for the re-watch
-- [x] 6.8 store/api: the recovery pair is published before the URL is
-      written (`AddServingLate`); a failed publish stores nothing, so the
-      retry is late again
+- [x] 6.8 store/api: the late STUMP is published before the URL is written
+      (`AddServingLate`); a failed publish stores nothing, so the retry is
+      late again
+
+## 7. Upstream review fixes
+
+- [x] 7.1 No BLOCK_PROCESSED for a late registration ahead of the block's own:
+      registrations found by the worker's re-read are folded into the
+      subtree's regular callback groups; `/watch` sends the inline STUMP
+      before the registration is stored and, after it, adds the subtree to
+      the URL's expected-STUMP set while the block's subtree counter is above
+      zero (`SubtreeCounterStore.Remaining`, both backends) and, unless the
+      counter is still above zero after that add, sends a BLOCK_PROCESSED
+      naming the URL's recorded subtrees and the mark's
+- [x] 7.2 store/sql: `serveLate` runs between two transactions, not inside
+      one; the second re-checks the row (mark changed, URL present, cap)
+- [x] 7.3 api: `/watch` waits at most 4 s for each late step; the step after
+      the write runs at most once per block served (with the latest mark for a
+      block that was laid out again, and not at all for a block whose
+      replacement STUMP could not be queued) and is not canceled by a client
+      disconnect
+- [x] 7.3a store: a late registration whose URL was stored by a concurrent
+      identical `/watch` keeps the mark and the TTL (Aerospike CAS retry, SQL
+      second pass)
+- [x] 7.4 block: regular STUMPs carry `txidSetHash` only while the flag is on
+- [x] 7.5 tests: worker `handleMessage` race path; late `/watch` while the
+      block is in flight and after it is done; record at the callback cap
+      (SQLite, Aerospike) and cap reached during the serve; serve outside the
+      row lock (SQLite, Postgres); bounded serve; `Remaining` (SQLite,
+      Aerospike)
+- [x] 7.6 docs: a txid whose first registrant arrives late carries no mark
