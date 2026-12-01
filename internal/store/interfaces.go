@@ -189,6 +189,11 @@ type BlockProcessedData struct {
 type SubtreeCounterStore interface {
 	Init(blockHash string, count int, data *BlockProcessedData) error
 	Decrement(blockHash string) (remaining int, data *BlockProcessedData, err error)
+	// Remaining reads the block's count without changing it. found is false
+	// when there is no counter record (never initialized, or expired). Late
+	// registration recovery uses it to tell a block whose BLOCK_PROCESSED is
+	// still to come (remaining > 0) from one that is done.
+	Remaining(blockHash string) (remaining int, found bool, err error)
 }
 
 // ExpectedStumpStore records, per (block, callbackURL), the set of subtree

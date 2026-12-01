@@ -145,6 +145,13 @@ func (c *countingSubtreeCounter) Decrement(blockHash string) (int, *store.BlockP
 	return c.values[blockHash], nil, nil
 }
 
+func (c *countingSubtreeCounter) Remaining(blockHash string) (int, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.values[blockHash]
+	return v, ok, nil
+}
+
 func (c *countingSubtreeCounter) decrementCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

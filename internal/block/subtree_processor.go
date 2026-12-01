@@ -47,21 +47,12 @@ type SubtreeResult struct {
 	// disclose which txids they watch (issue #282). Every key of
 	// CallbackGroups has an entry here.
 	Stumps map[string][]byte
-	// LateRegistrations are (URL, token) pairs that registered one of this
-	// subtree's txids while the subtree was being processed — after the
-	// registration lookup and before the mined mark was written — so they are
-	// in neither CallbackGroups nor the mark-based /watch recovery (their Add
-	// saw no mark yet). The caller serves them the way a late /watch is served.
-	LateRegistrations []LateRegistration
-}
-
-// LateRegistration is one registration found by the post-mark re-read; see
-// SubtreeResult.LateRegistrations.
-type LateRegistration struct {
-	TxID  string
-	URL   string
-	Token string
-	Mark  store.MinedMark
+	// LateRegistrations counts the (txid, URL) registrations that landed
+	// while this subtree was being processed — after the registration lookup
+	// and before the mined mark was written, so their /watch saw no mark —
+	// and were found by the post-mark re-read. They are already folded into
+	// CallbackGroups and Stumps; the count is for metrics.
+	LateRegistrations int
 }
 
 // ProcessBlockSubtree processes a single subtree within a block: retrieves the
@@ -91,8 +82,8 @@ type LateRegistration struct {
 // markMined, when true (and postMineTTLSec > 0), stamps each registered txid's
 // record with a mined mark — subtreeIndex, the block, and a STUMP for just
 // that txid — in the same batched write as the TTL, and re-reads the marked
-// txids once so registrations that landed during processing are returned as
-// LateRegistrations. This is late registration recovery; see
+// txids once so registrations that landed during processing join the
+// callback groups. This is late registration recovery; see
 // BlockConfig.LateRegistrationRecovery. Ignored on a /reprocess (filterURL
 // set): a one-URL re-emit must not overwrite a live mark.
 func ProcessBlockSubtree(
@@ -254,8 +245,7 @@ func ProcessBlockSubtree(
 	callbackGroups := stump.GroupByCallback(registrationsByTxID)
 
 	// 6.7: Build and encode one STUMP per callback URL.
-	stumps := make(map[string][]byte, len(callbackGroups))
-	for callbackURL, urlTxids := range callbackGroups {
+	buildStump := func(urlTxids []string) []byte {
 		registeredIndices := make(map[int]string, len(urlTxids))
 		for _, txid := range urlTxids {
 			if idx, ok := txidToIndex[txid]; ok {
@@ -266,7 +256,7 @@ func ProcessBlockSubtree(
 		s := stump.Build(blockHeight, leaves, internalNodes, registeredIndices)
 		if s == nil {
 			metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), 0, true)
-			continue
+			return nil
 		}
 		metrics.ObserveBumpBuild(time.Since(buildStart), len(leaves), len(registeredIndices), int(s.TreeHeight), false)
 
@@ -274,7 +264,13 @@ func ProcessBlockSubtree(
 		encodeStart := time.Now()
 		stumpData := s.Encode()
 		metrics.ObserveBumpEncode(time.Since(encodeStart), len(stumpData))
-		stumps[callbackURL] = stumpData
+		return stumpData
+	}
+	stumps := make(map[string][]byte, len(callbackGroups))
+	for callbackURL, urlTxids := range callbackGroups {
+		if stumpData := buildStump(urlTxids); stumpData != nil {
+			stumps[callbackURL] = stumpData
+		}
 	}
 	// Keep CallbackGroups and Stumps in step: a URL that produced no STUMP
 	// (only possible if none of its txids mapped to a leaf, which the lookup
@@ -361,10 +357,13 @@ func ProcessBlockSubtree(
 	// 6.13: Registrations that landed between the lookup in 6.4 and the mark
 	// write in 6.11 are in neither the callback groups nor the mark-based
 	// /watch recovery (their Add read the record before the mark existed).
-	// Read the marked txids once more and hand any URL the groups don't
-	// already cover back to the caller. Live path only: a /reprocess is
-	// scoped to one URL and must not deliver to anyone else.
-	var late []LateRegistration
+	// Read the marked txids once more and fold any URL the groups don't
+	// already cover into them: nothing has been published yet, so such a URL
+	// simply gets this subtree's regular STUMP, rebuilt over all of its txids
+	// here, and the block's BLOCK_PROCESSED like any other registrant. Live
+	// path only: a /reprocess is scoped to one URL and must not deliver to
+	// anyone else.
+	late := 0
 	if filterURL == "" && len(marks) > 0 {
 		markedTxids := make([]string, 0, len(marks))
 		for txid := range marks {
@@ -379,6 +378,7 @@ func ProcessBlockSubtree(
 			// and marks and TTLs are idempotent.
 			return nil, fmt.Errorf("re-reading registrations after mined mark for subtree %s in block %s: %w", subtreeHash, blockHash, err)
 		}
+		grown := make(map[string]struct{})
 		for txid, entries := range current {
 			known := make(map[string]struct{}, len(registrationsByTxID[txid]))
 			for _, u := range registrationsByTxID[txid] {
@@ -388,7 +388,27 @@ func ProcessBlockSubtree(
 				if _, ok := known[e.URL]; ok {
 					continue
 				}
-				late = append(late, LateRegistration{TxID: txid, URL: e.URL, Token: e.Token, Mark: marks[txid]})
+				known[e.URL] = struct{}{}
+				callbackGroups[e.URL] = append(callbackGroups[e.URL], txid)
+				// A URL that already had a group keeps the token the lookup
+				// chose for it: folding must not change the credential of a
+				// proof that was going out anyway. Only a URL new to the
+				// subtree takes its token from the re-read.
+				if _, regular := stumps[e.URL]; !regular {
+					if _, ok := urlTokens[e.URL]; !ok || e.Token != "" {
+						urlTokens[e.URL] = e.Token
+					}
+				}
+				grown[e.URL] = struct{}{}
+				late++
+			}
+		}
+		for callbackURL := range grown {
+			if stumpData := buildStump(callbackGroups[callbackURL]); stumpData != nil {
+				stumps[callbackURL] = stumpData
+			} else {
+				delete(callbackGroups, callbackURL)
+				delete(stumps, callbackURL)
 			}
 		}
 	}
@@ -398,7 +418,7 @@ func ProcessBlockSubtree(
 		logfields.SubtreeHash(subtreeHash),
 		logfields.BlockHash(blockHash),
 		"registeredTxids", len(registrations),
-		"lateRegistrations", len(late),
+		"lateRegistrations", late,
 	)
 
 	return &SubtreeResult{

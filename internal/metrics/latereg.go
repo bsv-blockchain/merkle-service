@@ -10,17 +10,18 @@ const (
 	// OutcomeNotMined: the record carried no mined mark (an ordinary, timely
 	// registration).
 	OutcomeNotMined = "not_mined"
-	// OutcomePublishFailed: the recovery STUMP/BLOCK_PROCESSED publish to the
-	// callback topic failed. On /watch nothing was stored and the call
-	// answered 503, so the client's retry is late again; in the subtree
-	// worker's post-mark re-read the registration is already stored and the
-	// work item is retried.
+	// OutcomePublishFailed: a late registration could not be served in full.
+	// Either its STUMP could not be queued — nothing was stored and /watch
+	// answered 503, so the client's retry is late again — or the registration
+	// was stored and the hand-over to BLOCK_PROCESSED that follows was left
+	// incomplete (/watch answered 200; see the warning it logs).
 	OutcomePublishFailed = "publish_failed"
 	// OutcomeDisabled: a late registration (a new URL on a marked record) but
 	// recovery is switched off or the api-server has no callback producer.
 	OutcomeDisabled = "disabled"
 	// OutcomeRaceDelivered: a registration that landed while its subtree was
-	// being processed was found by the worker's post-mark re-read and served.
+	// being processed was found by the worker's post-mark re-read and served
+	// with the subtree's regular callbacks.
 	OutcomeRaceDelivered = "race_delivered"
 )
 

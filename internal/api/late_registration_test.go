@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -20,13 +23,25 @@ type capturingPublisher struct {
 	mu      sync.Mutex
 	entries []kafka.BatchEntry
 	err     error
+	// failAfter, when > 0, fails every publish after that many succeeded.
+	failAfter int
+	// failCall, when > 0, fails that publish call only (1-based).
+	failCall int
+	calls    int
 }
 
-func (c *capturingPublisher) PublishBatch(_ context.Context, entries []kafka.BatchEntry) error {
+func (c *capturingPublisher) PublishBatch(ctx context.Context, entries []kafka.BatchEntry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err // like the Kafka client, which fails an unsent record whose context is done
+	}
 	if c.err != nil {
 		return c.err
+	}
+	c.calls++
+	if (c.failAfter > 0 && len(c.entries) >= c.failAfter) || c.calls == c.failCall {
+		return errors.New("kafka unavailable")
 	}
 	c.entries = append(c.entries, entries...)
 	return nil
@@ -159,4 +174,360 @@ func TestHandleWatch_PublishFailureIs503AndStoresNothing(t *testing.T) {
 	if len(rs.added) != 0 {
 		t.Errorf("registration stored despite the failed publish: %+v", rs.added)
 	}
+}
+
+// lateExpected is an in-memory ExpectedStumpStore for the late URL.
+type lateExpected struct {
+	indices []int
+	addErr  error
+}
+
+func (e *lateExpected) AddSubtreeIndex(_ string, idx int, _ []string) error {
+	if e.addErr != nil {
+		return e.addErr
+	}
+	if !slices.Contains(e.indices, idx) {
+		e.indices = append(e.indices, idx)
+		slices.Sort(e.indices)
+	}
+	return nil
+}
+
+func (e *lateExpected) GetSubtreeIndices(string, string) ([]int, error) {
+	return slices.Clone(e.indices), nil
+}
+
+// lateCounter is a SubtreeCounterStore that only answers Remaining.
+type lateCounter struct{ remaining int }
+
+func (*lateCounter) Init(string, int, *store.BlockProcessedData) error { return nil }
+func (*lateCounter) Decrement(string) (int, *store.BlockProcessedData, error) {
+	return 0, nil, errors.New("not used")
+}
+func (c *lateCounter) Remaining(string) (int, bool, error) { return c.remaining, true, nil }
+
+// TestHandleWatch_LateWhileBlockInFlight_StumpOnly: the URL already holds
+// regular STUMPs for subtrees 3 and 9 of a block that is still being
+// processed, and registers a txid of subtree 7 late. It gets the STUMP only —
+// a BLOCK_PROCESSED now would name a partial set — and, once the registration
+// is stored, subtree 7 joins its expected-STUMP set for the block's own
+// BLOCK_PROCESSED.
+func TestHandleWatch_LateWhileBlockInFlight_StumpOnly(t *testing.T) {
+	pub := &capturingPublisher{}
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	expected := &lateExpected{indices: []int{3, 9}}
+	s := &Server{
+		regStore: rs, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateExpectedStumps: expected, lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	msgs := pub.decoded(t)
+	if len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump || !bytes.Equal(msgs[0].StumpInline, lateMark.Path) {
+		t.Fatalf("published %+v, want the inline STUMP and no BLOCK_PROCESSED", msgs)
+	}
+	if !slices.Equal(expected.indices, []int{3, 7, 9}) {
+		t.Errorf("expected-STUMP set = %v, want [3 7 9]", expected.indices)
+	}
+	if len(rs.added) != 1 {
+		t.Errorf("registration not stored: %+v", rs.added)
+	}
+}
+
+// TestHandleWatch_LateAfterBlockDone_BlockProcessedNamesTheFullSet: once the
+// block is done the pair goes out, and the BLOCK_PROCESSED names the URL's
+// regular subtrees together with the late one.
+func TestHandleWatch_LateAfterBlockDone_BlockProcessedNamesTheFullSet(t *testing.T) {
+	pub := &capturingPublisher{}
+	expected := &lateExpected{indices: []int{3, 9}}
+	s := &Server{
+		regStore: &fakeRegStore{mark: lateMark, mined: true}, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateExpectedStumps: expected, lateCounter: &lateCounter{},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	msgs := pub.decoded(t)
+	if len(msgs) != 2 || msgs[0].Type != kafka.CallbackStump || msgs[1].Type != kafka.CallbackBlockProcessed {
+		t.Fatalf("published %+v, want STUMP then BLOCK_PROCESSED", msgs)
+	}
+	if !slices.Equal(msgs[1].ExpectedSubtreeIndices, []int{3, 7, 9}) {
+		t.Errorf("BLOCK_PROCESSED expected set = %v, want [3 7 9]", msgs[1].ExpectedSubtreeIndices)
+	}
+	if !slices.Equal(expected.indices, []int{3, 9}) {
+		t.Errorf("expected-STUMP set = %v after a done block, want [3 9] unchanged", expected.indices)
+	}
+}
+
+// stuckPublisher does not return until released, whatever happens to the
+// context — like an idempotent Kafka producer waiting on a request it has
+// already sent.
+type stuckPublisher struct{ release chan struct{} }
+
+func (p stuckPublisher) PublishBatch(context.Context, []kafka.BatchEntry) error {
+	<-p.release
+	return nil
+}
+
+// TestHandleWatch_SlowPublishIsBounded: a broker that does not answer cannot
+// hold a late /watch open, even when the producer ignores the context. The
+// handler stops waiting at its deadline, the caller is told to retry, and
+// nothing is stored.
+func TestHandleWatch_SlowPublishIsBounded(t *testing.T) {
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	pub := stuckPublisher{release: make(chan struct{})}
+	defer close(pub.release)
+	s := &Server{
+		regStore: rs, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateServeTimeout: 20 * time.Millisecond,
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	start := time.Now()
+	w := postWatch(router, lateWatchBody())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("late /watch took %v with a 20ms serve deadline", elapsed)
+	}
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when the serve deadline passes, got %d", w.Code)
+	}
+	if len(rs.added) != 0 {
+		t.Errorf("registration stored despite the failed serve: %+v", rs.added)
+	}
+}
+
+// TestHandleWatch_LateInFlightButNotStored_ExpectedSetUntouched: the serve
+// succeeded but the registration was refused (the callback cap was reached
+// meanwhile). Nothing may be added to the URL's expected-STUMP set: an index
+// for a registration that does not exist could never be satisfied by a
+// /reprocess, and would keep the subscriber from finalizing the block and
+// its on-time transactions.
+func TestHandleWatch_LateInFlightButNotStored_ExpectedSetUntouched(t *testing.T) {
+	expected := &lateExpected{indices: []int{3, 9}}
+	s := &Server{
+		regStore:                &fakeRegStore{mark: lateMark, mined: true, storeErr: store.ErrMaxCallbacksPerTxIDExceeded},
+		lateRegistrationEnabled: true, callbackProducer: &capturingPublisher{},
+		lateExpectedStumps: expected, lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", w.Code, w.Body.String())
+	}
+	if !slices.Equal(expected.indices, []int{3, 9}) {
+		t.Errorf("expected-STUMP set = %v after a refused registration, want [3 9] untouched", expected.indices)
+	}
+}
+
+// TestHandleWatch_LateInFlight_ExpectedSetWriteFailureIsNotFatal: the
+// registration is stored and served; failing to add the subtree to the
+// expected-STUMP set only means the block's BLOCK_PROCESSED does not name it.
+func TestHandleWatch_LateInFlight_ExpectedSetWriteFailureIsNotFatal(t *testing.T) {
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	s := &Server{
+		regStore: rs, lateRegistrationEnabled: true, callbackProducer: &capturingPublisher{},
+		lateExpectedStumps: &lateExpected{addErr: errors.New("store down")}, lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK || len(rs.added) != 1 {
+		t.Fatalf("code %d, stored %d; want 200 and the registration stored", w.Code, len(rs.added))
+	}
+}
+
+// TestHandleWatch_LateDoneButNotStored_OnlyTheStump: the block is done, the
+// STUMP was queued, and the registration is then refused (the callback cap
+// was reached meanwhile). Nothing that names the subtree may have gone out:
+// a BLOCK_PROCESSED expecting it, for a URL with no registration there, could
+// never be satisfied by a /reprocess if the STUMP went missing.
+func TestHandleWatch_LateDoneButNotStored_OnlyTheStump(t *testing.T) {
+	pub := &capturingPublisher{}
+	expected := &lateExpected{indices: []int{3, 9}}
+	s := &Server{
+		regStore:                &fakeRegStore{mark: lateMark, mined: true, storeErr: store.ErrMaxCallbacksPerTxIDExceeded},
+		lateRegistrationEnabled: true, callbackProducer: pub,
+		lateExpectedStumps: expected, lateCounter: &lateCounter{},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", w.Code, w.Body.String())
+	}
+	msgs := pub.decoded(t)
+	if len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump {
+		t.Fatalf("published %+v for a refused registration, want the STUMP only", msgs)
+	}
+	if !slices.Equal(expected.indices, []int{3, 9}) {
+		t.Errorf("expected-STUMP set = %v after a refused registration, want [3 9] untouched", expected.indices)
+	}
+}
+
+// TestHandleWatch_LateStoredButHandOverFails_Is200: the registration is
+// stored and its STUMP queued; the BLOCK_PROCESSED that follows cannot be
+// queued. The caller is not asked to retry — a second /watch from this URL
+// would no longer be late — and the registration stays.
+func TestHandleWatch_LateStoredButHandOverFails_Is200(t *testing.T) {
+	pub := &capturingPublisher{failAfter: 1}
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	s := &Server{regStore: rs, lateRegistrationEnabled: true, callbackProducer: pub, lateCounter: &lateCounter{}}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK || len(rs.added) != 1 {
+		t.Fatalf("code %d, stored %d; want 200 and the registration stored", w.Code, len(rs.added))
+	}
+	if msgs := pub.decoded(t); len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump {
+		t.Fatalf("published %+v, want the STUMP only", msgs)
+	}
+}
+
+// TestHandleWatch_MarkMovedDuringServe_EachBlockIsCompleted: the tx is mined
+// in another block while the late STUMP is being queued, so the store serves
+// both marks before it writes the URL. Each block then gets its hand-over;
+// completing only the last one would leave the first STUMP without a
+// BLOCK_PROCESSED.
+func TestHandleWatch_MarkMovedDuringServe_EachBlockIsCompleted(t *testing.T) {
+	pub := &capturingPublisher{}
+	second := store.MinedMark{BlockHash: "blk-remined", BlockHeight: 43, SubtreeIndex: 2, Path: []byte{0x0d}}
+	s := &Server{
+		regStore:                &fakeRegStore{mark: lateMark, mined: true, movedTo: &second},
+		lateRegistrationEnabled: true, callbackProducer: pub,
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	msgs := pub.decoded(t)
+	got := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		got = append(got, string(m.Type)+" "+m.BlockHash)
+	}
+	want := []string{"STUMP blk-late", "STUMP blk-remined", "BLOCK_PROCESSED blk-late", "BLOCK_PROCESSED blk-remined"}
+	if !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
+	}
+}
+
+// TestHandleWatch_SameBlockRelaidOut_OnlyTheCurrentLayoutIsCompleted: the
+// block is processed again with a different subtree layout while the late
+// STUMP is being queued (two datahubs can partition one block differently),
+// so the store serves both marks. Only the current layout's subtree is named
+// afterwards: an entry for the old index would promise a STUMP that a
+// /reprocess under the current layout cannot regenerate.
+func TestHandleWatch_SameBlockRelaidOut_OnlyTheCurrentLayoutIsCompleted(t *testing.T) {
+	pub := &capturingPublisher{}
+	relaid := store.MinedMark{BlockHash: lateMark.BlockHash, BlockHeight: lateMark.BlockHeight, SubtreeIndex: 3, Path: []byte{0x0e}}
+	expected := &lateExpected{}
+	s := &Server{
+		regStore:                &fakeRegStore{mark: lateMark, mined: true, movedTo: &relaid},
+		lateRegistrationEnabled: true, callbackProducer: pub,
+		lateExpectedStumps: expected, lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if !slices.Equal(expected.indices, []int{3}) {
+		t.Errorf("expected-STUMP set = %v, want [3]: only the current layout's subtree", expected.indices)
+	}
+}
+
+// TestHandleWatch_ClientGoneAfterTheStore_StillCompletes: the caller hangs up
+// once the registration is stored. The hand-over must still run — its retry
+// would no longer be late, so nothing else would send the BLOCK_PROCESSED.
+func TestHandleWatch_ClientGoneAfterTheStore_StillCompletes(t *testing.T) {
+	pub := &capturingPublisher{}
+	ctx, hangUp := context.WithCancel(context.Background())
+	rs := &fakeRegStore{mark: lateMark, mined: true, beforeStore: hangUp}
+	s := &Server{regStore: rs, lateRegistrationEnabled: true, callbackProducer: pub}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/watch", bytes.NewBufferString(lateWatchBody()))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	if len(rs.added) != 1 {
+		t.Fatalf("registration not stored: %+v", rs.added)
+	}
+	msgs := pub.decoded(t)
+	if len(msgs) != 2 || msgs[0].Type != kafka.CallbackStump || msgs[1].Type != kafka.CallbackBlockProcessed {
+		t.Fatalf("published %+v, want the STUMP and, after the caller went away, the BLOCK_PROCESSED", msgs)
+	}
+}
+
+// TestHandleWatch_RepeatPublishFailsForAStoredURL: while the late STUMP is
+// being queued the mark moves and a concurrent identical /watch stores the
+// URL; the repeat publish for the new mark then fails. The stores report
+// success — the registration exists — and the handler must follow: 200, not a
+// 503 whose retry would arrive as a re-watch and drop the mark.
+func TestHandleWatch_RepeatPublishFailsForAStoredURL(t *testing.T) {
+	newServer := func(movedTo store.MinedMark) (*Server, *capturingPublisher, *lateExpected) {
+		pub := &capturingPublisher{failCall: 2} // the repeat STUMP publish
+		expected := &lateExpected{indices: []int{9}}
+		s := &Server{
+			regStore:                &fakeRegStore{mark: lateMark, mined: true, movedTo: &movedTo, storedMeanwhile: true},
+			lateRegistrationEnabled: true, callbackProducer: pub,
+			lateExpectedStumps: expected, lateCounter: &lateCounter{remaining: 1},
+		}
+		s.InitBase("test")
+		return s, pub, expected
+	}
+	watch := func(s *Server) int {
+		router := chi.NewRouter()
+		router.Post("/watch", s.handleWatch)
+		return postWatch(router, lateWatchBody()).Code
+	}
+
+	// The mark moved to another block: the first block's STUMP was queued by
+	// this request, so its hand-over still runs.
+	t.Run("another block", func(t *testing.T) {
+		s, pub, expected := newServer(store.MinedMark{BlockHash: "blk-remined", SubtreeIndex: 2, Path: []byte{0x0d}})
+		if code := watch(s); code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", code)
+		}
+		if msgs := pub.decoded(t); len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump || msgs[0].BlockHash != lateMark.BlockHash {
+			t.Fatalf("published %+v, want the first block's STUMP only", msgs)
+		}
+		if !slices.Equal(expected.indices, []int{7, 9}) {
+			t.Errorf("expected-STUMP set = %v, want [7 9]: the first block's hand-over", expected.indices)
+		}
+	})
+
+	// The same block was laid out again: the index this request queued a
+	// STUMP for is superseded and must not be named.
+	t.Run("same block, new layout", func(t *testing.T) {
+		s, _, expected := newServer(store.MinedMark{BlockHash: lateMark.BlockHash, SubtreeIndex: 3, Path: []byte{0x0e}})
+		if code := watch(s); code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", code)
+		}
+		if !slices.Equal(expected.indices, []int{9}) {
+			t.Errorf("expected-STUMP set = %v, want [9] untouched: the old layout's index is superseded", expected.indices)
+		}
+	})
 }

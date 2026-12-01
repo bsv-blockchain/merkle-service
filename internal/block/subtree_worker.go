@@ -12,7 +12,6 @@ import (
 	"github.com/bsv-blockchain/merkle-service/internal/config"
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
-	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/retryutil"
@@ -416,15 +415,10 @@ func (s *SubtreeWorkerService) handleMessage(ctx context.Context, msg *kafka.Mes
 			}
 		}
 		// Registrations that landed while this subtree was being processed
-		// (late registration recovery's race window). Served exactly like a
-		// late /watch: STUMP inline + BLOCK_PROCESSED to that URL only. A
-		// publish failure re-drives the work item like any other publish
-		// failure; delivery-side dedup is bypassed on these messages, so a
-		// re-drive delivers them again rather than losing them.
-		if len(result.LateRegistrations) > 0 {
-			if pubErr := s.publishLateRegistrations(ctx, workMsg, result.LateRegistrations); pubErr != nil {
-				return s.handleTransientFailure(ctx, workMsg, pubErr)
-			}
+		// were folded into the groups just published (ProcessBlockSubtree's
+		// post-mark re-read); count them once their STUMPs are out.
+		for i := 0; i < result.LateRegistrations; i++ {
+			metrics.IncLateRegistration(metrics.OutcomeRaceDelivered)
 		}
 	}
 
@@ -678,26 +672,6 @@ func (s *SubtreeWorkerService) decrementCounterAndMaybeEmit(ctx context.Context,
 			)
 			return fmt.Errorf("emitting BLOCK_PROCESSED for block %s: %w", blockHash, emitErr)
 		}
-	}
-	return nil
-}
-
-// publishLateRegistrations serves registrations found by the post-mark
-// re-read (SubtreeResult.LateRegistrations) with the same STUMP and
-// BLOCK_PROCESSED pair a late /watch receives.
-func (s *SubtreeWorkerService) publishLateRegistrations(ctx context.Context, workMsg *kafka.SubtreeWorkMessage, late []LateRegistration) error {
-	for _, l := range late {
-		if err := latereg.Publish(ctx, s.callbackProducer, l.TxID, l.URL, l.Token, l.Mark); err != nil {
-			metrics.IncLateRegistration(metrics.OutcomePublishFailed)
-			return fmt.Errorf("publishing late-registration callbacks for %s in block %s subtree %d: %w",
-				l.URL, workMsg.BlockHash, workMsg.SubtreeIndex, err)
-		}
-		metrics.IncLateRegistration(metrics.OutcomeRaceDelivered)
-		s.Logger.Info("served registration that landed during subtree processing",
-			logfields.BlockHash(workMsg.BlockHash),
-			logfields.SubtreeIndex(workMsg.SubtreeIndex),
-			logfields.CallbackURL(l.URL),
-		)
 	}
 	return nil
 }
