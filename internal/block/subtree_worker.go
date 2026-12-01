@@ -745,7 +745,6 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			CallbackToken: result.CallbackTokens[callbackURL],
 			Type:          kafka.CallbackStump,
 			BlockHash:     workMsg.BlockHash,
-			TxIDSetHash:   kafka.TxIDSetHash(result.CallbackGroups[callbackURL]),
 			SubtreeHash:   workMsg.SubtreeHash,
 			SubtreeIndex:  workMsg.SubtreeIndex,
 			StumpRef:      stumpRefs[callbackURL],
@@ -755,6 +754,14 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			// suppressed and never reach the requesting arcade (#208). Live
 			// announcements leave this false so normal dedup is unchanged.
 			BypassDedup: workMsg.OverrideCallbackURL != "",
+		}
+		// Scope the delivery dedup key to this URL's txid set only while late
+		// registration recovery is on. It lets a re-driven work item whose
+		// set grew (a URL that registered between attempts) through, which a
+		// late registration relies on; with the feature off the key stays
+		// exactly what it was, so an upgrade changes no delivery key.
+		if s.blockCfg.LateRegistrationRecoveryEnabled() {
+			msg.TxIDSetHash = kafka.TxIDSetHash(result.CallbackGroups[callbackURL])
 		}
 		data, encErr := msg.Encode()
 		if encErr != nil {
