@@ -70,6 +70,11 @@ type sweeper struct {
 	logger       *slog.Logger
 	done         chan struct{}
 	once         sync.Once
+	// onExpiredKeys, when set, runs inside each child-bearing sweep
+	// transaction after the expired parent keys are selected and before any
+	// row is deleted. Tests only: it lets them interleave a concurrent writer
+	// with an in-flight sweep.
+	onExpiredKeys func(parent string, keys []interface{})
 }
 
 func newSweeper(db *sql.DB, d *dialect, interval, urlRetention time.Duration, logger *slog.Logger) *sweeper {
@@ -267,6 +272,9 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	}
 	if len(keys) == 0 {
 		return 0, nil
+	}
+	if s.onExpiredKeys != nil {
+		s.onExpiredKeys(t.parent, keys)
 	}
 
 	placeholders := make([]string, len(keys))
