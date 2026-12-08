@@ -227,10 +227,20 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	//    concurrent writers may block (sqlite) or wait for row locks
 	//    (postgres) but we never delete a child whose parent we won't also
 	//    delete in this same batch.
+	//
+	//    On Postgres the selected parents are locked (FOR UPDATE) before any
+	//    child is deleted, because the DELETEs below go by key and do not
+	//    re-check expiry. A writer that re-arms a parent (e.g. a
+	//    re-registration clearing expires_at) therefore either commits before
+	//    the lock — the row no longer qualifies and is not selected — or
+	//    waits for this sweep to commit and then re-creates the row and its
+	//    children. SKIP LOCKED leaves rows a writer is still re-arming to a
+	//    later tick, and keeps concurrent sweepers (one per service instance)
+	//    from blocking or deadlocking on each other.
 	var selectQ string
 	if isPostgres(s.d) {
 		selectQ = fmt.Sprintf(
-			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < now() LIMIT %d",
+			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < now() LIMIT %d FOR UPDATE SKIP LOCKED",
 			t.parentKey, t.parent, batch,
 		)
 	} else {

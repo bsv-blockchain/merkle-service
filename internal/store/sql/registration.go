@@ -44,7 +44,10 @@ func newRegistrationStore(db *sql.DB, d *dialect, maxCallbacksPerTxID int) *regi
 // applies and the tx is watched again until its next mine. This matches the
 // Aerospike store, whose Put rewrites the record's expiry, and is what lets
 // a client keep watching a tx whose block was orphaned — the re-mine can land
-// well after the post-mine TTL (mainnet 973522, 2026-10-31).
+// well after the post-mine TTL (mainnet 973522, 2026-10-31). The re-arm
+// relies on the sweeper locking the expired rows it selects (see
+// sweepTableBatch): on Postgres a concurrent sweep either no longer selects
+// the txid, or this upsert waits for it to commit and re-inserts the row.
 func (s *registrationStore) Add(txid, callbackURL, callbackToken string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
