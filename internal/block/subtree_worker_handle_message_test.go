@@ -145,6 +145,13 @@ func (c *countingSubtreeCounter) Decrement(blockHash string) (int, *store.BlockP
 	return c.values[blockHash], nil, nil
 }
 
+func (c *countingSubtreeCounter) Remaining(blockHash string) (int, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.values[blockHash]
+	return v, ok, nil
+}
+
 func (c *countingSubtreeCounter) decrementCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -193,6 +200,11 @@ func (s *staticRegStore) BatchGet(txids []string) (map[string][]store.CallbackEn
 }
 func (s *staticRegStore) UpdateTTL(txid string, ttl time.Duration) error         { return nil }
 func (s *staticRegStore) BatchUpdateTTL(txids []string, ttl time.Duration) error { return nil }
+func (s *staticRegStore) AddServingLate(string, string, string, func(store.MinedMark) error) (bool, error) {
+	return false, nil
+}
+
+func (s *staticRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error { return nil }
 
 // rawSubtreeServer serves a raw 32-byte-hash subtree payload at any path. The
 // merkle-service pulls subtree binary from DataHub when its blob store doesn't

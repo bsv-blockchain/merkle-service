@@ -78,6 +78,11 @@ func (f *fakeSubtreeCounter) Decrement(blockHash string) (int, *store.BlockProce
 	return f.values[blockHash], nil, nil
 }
 
+func (f *fakeSubtreeCounter) Remaining(blockHash string) (int, bool, error) {
+	v, ok := f.get(blockHash)
+	return v, ok, nil
+}
+
 func (f *fakeSubtreeCounter) get(blockHash string) (int, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

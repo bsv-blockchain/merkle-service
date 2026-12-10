@@ -60,6 +60,14 @@ type reprocessRegStore struct {
 }
 
 func (r *reprocessRegStore) Add(string, string, string) error { return nil }
+func (r *reprocessRegStore) AddServingLate(string, string, string, func(store.MinedMark) error) (bool, error) {
+	return false, nil
+}
+
+func (r *reprocessRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error {
+	return nil
+}
+
 func (r *reprocessRegStore) Get(txid string) ([]store.CallbackEntry, error) {
 	return r.byTxID[txid], nil
 }
@@ -114,12 +122,12 @@ func TestProcessBlockSubtree_FilterURL_ScopesToRequester(t *testing.T) {
 
 	result, err := ProcessBlockSubtree(
 		context.Background(),
-		subtreeHash, 1, "blk-fix", server.URL,
+		subtreeHash, 1, "blk-fix", 0, server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		urlA, "tok-a-override",
 		nil,
 		testLogger(),
@@ -165,12 +173,12 @@ func TestProcessBlockSubtree_FilterURL_NoMatch(t *testing.T) {
 
 	result, err := ProcessBlockSubtree(
 		context.Background(),
-		subtreeHash, 1, "blk-fix", server.URL,
+		subtreeHash, 1, "blk-fix", 0, server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		subtreeStore,
 		regStore,
 		nil, nil,
-		0,
+		0, false,
 		"https://requester.example/cb", "",
 		nil,
 		testLogger(),

@@ -165,3 +165,24 @@ func (s *aerospikeSubtreeCounter) Decrement(blockHash string) (remaining int, da
 
 	return val, data, nil
 }
+
+// Remaining reads the counter without changing the count.
+func (s *aerospikeSubtreeCounter) Remaining(blockHash string) (remaining int, found bool, err error) {
+	key, err := as.NewKey(s.client.Namespace(), s.setName, blockHash)
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to create key: %w", err)
+	}
+	record, err := s.client.Client().Get(s.client.ReadPolicy(), key, subtreeCounterBin)
+	if err != nil {
+		var asErr as.Error
+		if errors.As(err, &asErr) && asErr.Matches(astypes.KEY_NOT_FOUND_ERROR) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("failed to read subtree counter: %w", err)
+	}
+	val, ok := record.Bins[subtreeCounterBin].(int)
+	if !ok {
+		return 0, false, fmt.Errorf("unexpected type for counter bin: %T", record.Bins[subtreeCounterBin])
+	}
+	return val, true, nil
+}

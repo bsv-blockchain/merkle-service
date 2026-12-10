@@ -21,7 +21,49 @@ import (
 type fakeRegStore struct {
 	addErr error
 	added  []struct{ txid, url, token string }
+	// mark/mined stand in for a record the block path has already stamped:
+	// AddServingLate treats the call as a late registration and serves it
+	// before storing, like the real stores.
+	mark  store.MinedMark
+	mined bool
+	// storeErr fails the write that follows a successful serve — e.g. the
+	// callback cap reached meanwhile.
+	storeErr error
+	// movedTo, when set, is a second mark served before the write: the block
+	// path re-stamped the record while the first serve was in progress.
+	movedTo *store.MinedMark
+	// storedMeanwhile models a concurrent identical /watch that stored the
+	// URL before the second serve: like the real stores, a failure of that
+	// repeat serve is then not an error.
+	storedMeanwhile bool
+	// beforeStore, when set, runs after the serve and before the write.
+	beforeStore func()
 }
+
+func (f *fakeRegStore) AddServingLate(txid, url, token string, serveLate func(store.MinedMark) error) (bool, error) {
+	if f.addErr != nil {
+		return false, f.addErr
+	}
+	if f.mined && serveLate != nil {
+		if err := serveLate(f.mark); err != nil {
+			return false, err
+		}
+		if f.movedTo != nil {
+			if err := serveLate(*f.movedTo); err != nil && !f.storedMeanwhile {
+				return false, err
+			}
+		}
+	}
+	if f.beforeStore != nil {
+		f.beforeStore()
+	}
+	if f.storeErr != nil {
+		return false, f.storeErr
+	}
+	return f.mined, f.Add(txid, url, token)
+}
+
+func (f *fakeRegStore) BatchMarkMined(map[string]store.MinedMark, time.Duration) error { return nil }
 
 func (f *fakeRegStore) Add(txid, url, token string) error {
 	if f.addErr != nil {

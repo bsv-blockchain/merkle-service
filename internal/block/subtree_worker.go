@@ -365,6 +365,7 @@ func (s *SubtreeWorkerService) handleMessage(ctx context.Context, msg *kafka.Mes
 		workMsg.SubtreeHash,
 		uint64(workMsg.BlockHeight),
 		workMsg.BlockHash,
+		workMsg.SubtreeIndex,
 		workMsg.DataHubURL,
 		s.dataHubClient,
 		s.subtreeStore,
@@ -372,6 +373,7 @@ func (s *SubtreeWorkerService) handleMessage(ctx context.Context, msg *kafka.Mes
 		s.regCache,
 		s.batchSem,
 		s.blockCfg.PostMineTTLSec,
+		s.blockCfg.LateRegistrationRecoveryEnabled(),
 		workMsg.OverrideCallbackURL,
 		workMsg.OverrideCallbackToken,
 		s.seenCounter,
@@ -411,6 +413,12 @@ func (s *SubtreeWorkerService) handleMessage(ctx context.Context, msg *kafka.Mes
 			if recErr := s.expectedStumps.AddSubtreeIndex(workMsg.BlockHash, workMsg.SubtreeIndex, urls); recErr != nil {
 				return s.handleTransientFailure(ctx, workMsg, fmt.Errorf("recording expected-STUMP indices: %w", recErr))
 			}
+		}
+		// Registrations that landed while this subtree was being processed
+		// were folded into the groups just published (ProcessBlockSubtree's
+		// post-mark re-read); count them once their STUMPs are out.
+		for i := 0; i < result.LateRegistrations; i++ {
+			metrics.IncLateRegistration(metrics.OutcomeRaceDelivered)
 		}
 	}
 
@@ -746,6 +754,14 @@ func (s *SubtreeWorkerService) publishSubtreeCallbacks(ctx context.Context, work
 			// suppressed and never reach the requesting arcade (#208). Live
 			// announcements leave this false so normal dedup is unchanged.
 			BypassDedup: workMsg.OverrideCallbackURL != "",
+		}
+		// Scope the delivery dedup key to this URL's txid set only while late
+		// registration recovery is on. It lets a re-driven work item whose
+		// set grew (a URL that registered between attempts) through, which a
+		// late registration relies on; with the feature off the key stays
+		// exactly what it was, so an upgrade changes no delivery key.
+		if s.blockCfg.LateRegistrationRecoveryEnabled() {
+			msg.TxIDSetHash = kafka.TxIDSetHash(result.CallbackGroups[callbackURL])
 		}
 		data, encErr := msg.Encode()
 		if encErr != nil {

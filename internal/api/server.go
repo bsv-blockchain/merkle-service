@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/merkle-service/internal/config"
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/service"
@@ -66,6 +67,56 @@ type Server struct {
 	// reprocessSem caps concurrent in-flight POST /reprocess requests. nil when
 	// api.maxInflightReprocess <= 0 (cap disabled). Built in Init.
 	reprocessSem chan struct{}
+	// callbackProducer publishes to the callback topic for late registration
+	// recovery (a /watch whose txid is already mined is served from the
+	// record's mined mark; see package latereg). nil disables the serving half;
+	// the block path's stamping is governed by
+	// BlockConfig.LateRegistrationRecovery.
+	callbackProducer latereg.Publisher
+	// lateExpectedStumps and lateCounter let latereg.Complete tell a block
+	// that is still being processed from one that is done; see latereg.Deps.
+	lateExpectedStumps store.ExpectedStumpStore
+	lateCounter        store.SubtreeCounterStore
+	// lateRegistrationEnabled mirrors BlockConfig.LateRegistrationRecovery for
+	// the api-server, which only holds APIConfig.
+	lateRegistrationEnabled bool
+	// lateServeTimeout is how long /watch waits for one late-registration
+	// step (see waitLate). Zero means defaultLateServeTimeout.
+	lateServeTimeout time.Duration
+}
+
+// defaultLateServeTimeout keeps a late /watch from waiting on a struggling
+// broker past the server's 10 s WriteTimeout, so the response can still be
+// written: a late /watch normally waits twice, for the STUMP before the
+// registration is stored and for the hand-over after it. (A mark that changes
+// during the STUMP publish adds a wait.)
+const defaultLateServeTimeout = 4 * time.Second
+
+// LateRegistrationDeps wires late registration recovery into /watch. Pass
+// nil, or a nil CallbackProducer, to leave /watch serving nothing for mined
+// txids (the pre-recovery behavior).
+type LateRegistrationDeps struct {
+	CallbackProducer *kafka.Producer
+	// ExpectedStumps and SubtreeCounter are the stores the subtree workers
+	// use. Pass a nil ExpectedStumps when block.emitExpectedStumpSet is off.
+	ExpectedStumps store.ExpectedStumpStore
+	SubtreeCounter store.SubtreeCounterStore
+	// Enabled should be BlockConfig.LateRegistrationRecoveryEnabled().
+	Enabled bool
+}
+
+// SetLateRegistrationDeps wires the callback producer, stores and switch for
+// late registration recovery. Safe to call before or after Init.
+func (s *Server) SetLateRegistrationDeps(deps *LateRegistrationDeps) {
+	if deps == nil {
+		return
+	}
+	if deps.CallbackProducer != nil {
+		s.callbackProducer = deps.CallbackProducer
+	}
+	s.lateExpectedStumps = deps.ExpectedStumps
+	s.lateCounter = deps.SubtreeCounter
+	s.lateRegistrationEnabled = deps.Enabled
 }
 
 // reprocessBlockProducer is the minimal kafka.Producer surface the /reprocess

@@ -485,6 +485,33 @@ block:
   # Env: BLOCK_EMIT_EXPECTED_STUMP_SET
   emitExpectedStumpSet: true
 
+  # Late registration recovery. A /watch that arrives after its txid's block
+  # was processed used to receive nothing (registrations are resolved per
+  # subtree at processing time), leaving the subscriber to /reprocess the whole
+  # block. With this on, the subtree worker stamps a mined mark (block hash,
+  # height, subtree index, single-tx STUMP) on the record of each txid that had
+  # at least one registration when its subtree was looked up, in the same
+  # batched write that sets postMineTTLSec — no extra round trip, about 1 KB
+  # per registered txid for the TTL's lifetime — and re-reads the marked txids
+  # once so registrations that landed mid-processing are served with the
+  # subtree's regular callbacks. /watch then serves
+  # a new callback URL on a marked record from the mark: the STUMP inline, and,
+  # after the registration is stored, a BLOCK_PROCESSED to that URL only once
+  # the block is done (while the block is still being processed the subtree
+  # joins the URL's expected-STUMP set instead and the block's own
+  # BLOCK_PROCESSED follows; with emitExpectedStumpSet off, the
+  # BLOCK_PROCESSED to that URL is always sent).
+  # Not covered: a txid nobody had registered when its subtree was processed
+  # carries no mark, so its first registrant, if late, is not served and still
+  # needs /reprocess.
+  # Needs postMineTTLSec > 0 (the mark lives on the record). Off by default:
+  # enable only once every callback-delivery replica runs a version that
+  # understands stumpInline and txidSetHash (an older one would POST a STUMP
+  # without proof bytes). The all-in-one binary upgrades atomically and can
+  # enable it at once. While it is off, callback delivery keys are unchanged.
+  # Env: BLOCK_LATE_REGISTRATION_RECOVERY
+  lateRegistrationRecovery: false
+
 # ---------------------------------------------------------------------------
 # Callback Delivery
 # ---------------------------------------------------------------------------

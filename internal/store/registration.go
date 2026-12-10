@@ -22,6 +22,15 @@ const (
 	// Short single-character keys keep the on-wire payload small.
 	callbackEntryURLKey   = "u"
 	callbackEntryTokenKey = "t"
+
+	// Mined mark bins, stamped by BatchMarkMined once the txid is in a block
+	// and read back by AddServingLate for late registration recovery.
+	// Short names keep the record small; the mark is mostly the path
+	// (0.6-0.8 KB for a 32k- to 1M-leaf subtree).
+	minedBlockBin   = "mb" // block hash, display-order hex
+	minedHeightBin  = "mh" // block height
+	minedSubtreeBin = "ms" // subtree index within the block
+	minedPathBin    = "mp" // single-tx STUMP, BRC-0074 binary
 )
 
 // ErrMaxCallbacksPerTxIDExceeded is returned by RegistrationStore.Add when
@@ -73,7 +82,20 @@ func NewRegistrationStore(client *AerospikeClient, setName string, maxRetries, r
 // loser finds the URL already present (idempotent success).
 const addCASMaxAttempts = 5
 
-// Add registers a (callbackURL, callbackToken) entry for a txid.
+// Add registers a (callbackURL, callbackToken) entry for a txid. It is
+// AddServingLate without a serve callback; see there for the storage shape,
+// concurrency and TTL notes.
+func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) error {
+	_, err := s.AddServingLate(txid, callbackURL, callbackToken, nil)
+	return err
+}
+
+// AddServingLate registers a (callbackURL, callbackToken) entry for a txid.
+// When the record carries a mined mark (BatchMarkMined) and this call adds
+// the URL, it is a late registration: serveLate runs between the CAS loop's
+// Get and its Put, and the Put happens only if it succeeded. The mark comes
+// from that Get, so a late registration costs no extra round trip to detect.
+// A URL already present is not late and drops the mark (see the interface).
 //
 // Storage shape: callbacksBin holds an Aerospike CDT list of map entries
 // {u: url, t: token}. Set-semantics (one entry per URL) are enforced via a
@@ -93,30 +115,42 @@ const addCASMaxAttempts = 5
 // Concurrency: the count + idempotency check + write all run under
 // EXPECT_GEN_EQUAL. A concurrent writer that wins our race trips
 // GENERATION_ERROR / KEY_EXISTS_ERROR and we re-read and re-decide.
-func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) error {
+//
+// TTL: a late registration (a new URL on a mined record) keeps the record's
+// post-mine TTL (TTLDontUpdate). Every other write uses Expiration 0, the
+// namespace default-ttl (never expire in the shipped aerospike.conf): a new
+// record, a new URL before mining, and a URL watching the txid again — the
+// last re-arms a mined record so a reorged tx is still watched when it is
+// mined again past the post-mine TTL.
+func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(MinedMark) error) (bool, error) {
 	key, err := as.NewKey(s.client.Namespace(), s.setName, txid)
 	if err != nil {
-		return fmt.Errorf("failed to create key: %w", err)
+		return false, fmt.Errorf("failed to create key: %w", err)
 	}
 
+	var served *MinedMark
 	for attempt := 0; attempt < addCASMaxAttempts; attempt++ {
-		record, err := s.client.Client().Get(s.client.ReadPolicy(), key, callbacksBin)
+		record, err := s.client.Client().Get(s.client.ReadPolicy(), key,
+			callbacksBin, minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin)
 		if err != nil {
 			var asErr *as.AerospikeError
 			if errors.As(err, &asErr) && asErr.Matches(astypes.KEY_NOT_FOUND_ERROR) {
 				record = nil
 			} else {
-				return fmt.Errorf("failed to read registration: %w", err)
+				return false, fmt.Errorf("failed to read registration: %w", err)
 			}
 		}
 
 		var existing []interface{}
 		var generation uint32
+		var mark MinedMark
+		var mined bool
 		if record != nil {
 			generation = record.Generation
 			if v, ok := record.Bins[callbacksBin].([]interface{}); ok {
 				existing = v
 			}
+			mark, mined = parseMinedMark(record.Bins)
 		}
 
 		entries := parseCallbackEntries(existing)
@@ -137,9 +171,32 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 		}
 		if !found {
 			if s.maxCallbacksPerTxID > 0 && len(entries) >= s.maxCallbacksPerTxID {
-				return ErrMaxCallbacksPerTxIDExceeded
+				return false, ErrMaxCallbacksPerTxIDExceeded
 			}
 			next = append(next, encodeCallbackEntry(callbackURL, callbackToken))
+		}
+
+		late := mined && !found
+		// Serve before the write: if it fails nothing is stored and the
+		// client's retry is late again. A CAS retry serves again only if the
+		// mark changed meanwhile (a re-mine, or the same block laid out in
+		// different subtrees — teranode partitions a legacy block by the
+		// receiving node's setting, so two datahubs can disagree). That also
+		// holds when a concurrent identical /watch stored the URL in
+		// between: the caller must learn the mark that is current when this
+		// call completes, not only the one it served first.
+		moved := served != nil && mined && !served.Same(mark)
+		if serveLate != nil && ((late && served == nil) || moved) {
+			err := serveLate(mark)
+			switch {
+			case err == nil:
+				served = &mark
+			case !found:
+				return false, err
+			}
+			// A failed repeat serve for a URL that is already stored is
+			// not an error: the registration exists, and asking the caller
+			// to retry would turn it into a re-watch that drops the mark.
 		}
 
 		wp := s.client.WritePolicy(s.maxRetries, s.retryBaseMs)
@@ -151,9 +208,28 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 			wp.RecordExistsAction = as.UPDATE
 			wp.GenerationPolicy = as.EXPECT_GEN_EQUAL
 			wp.Generation = generation
+			// A new URL on a mined record is a late registration: it is served
+			// from the mark, so keep the post-mine TTL the block path set
+			// (Expiration 0 would mean the namespace default-ttl, never-expire
+			// in the shipped aerospike.conf). Every other update re-arms the
+			// record as before — in particular a URL watching the txid again,
+			// which is how a subscriber follows its tx after a reorg.
+			if late || served != nil {
+				wp.Expiration = as.TTLDontUpdate
+			}
 		}
 
 		bins := as.BinMap{callbacksBin: next}
+		if found && mined && served == nil {
+			// A URL already on a mined record watching again is following its
+			// tx after a reorg, so the mark may name an orphaned block. Drop it
+			// along with the re-arm; the next mine stamps a fresh one. Not
+			// after a serve: then this call is the late registration, and a
+			// concurrent identical /watch stored the URL between attempts.
+			for _, b := range []string{minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin} {
+				bins[b] = nil
+			}
+		}
 		if err := s.client.Client().Put(wp, key, bins); err != nil {
 			var asErr *as.AerospikeError
 			if errors.As(err, &asErr) {
@@ -162,13 +238,51 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 					continue
 				}
 			}
-			return fmt.Errorf("failed to add registration: %w", err)
+			return false, fmt.Errorf("failed to add registration: %w", err)
 		}
-		return nil
+		return late || served != nil, nil
 	}
 	// Persistent contention: surface as a transient error rather than silently
 	// dropping the registration. The caller may retry.
-	return fmt.Errorf("failed to add registration: generation contention after %d attempts", addCASMaxAttempts)
+	return false, fmt.Errorf("failed to add registration: generation contention after %d attempts", addCASMaxAttempts)
+}
+
+// parseMinedMark decodes the mined mark bins of a registration record. A
+// record without a block hash or path (never stamped, or stamped by a
+// partial write) reports mined=false.
+func parseMinedMark(bins as.BinMap) (MinedMark, bool) {
+	blockHash, _ := bins[minedBlockBin].(string)
+	path, _ := bins[minedPathBin].([]byte)
+	if blockHash == "" || len(path) == 0 {
+		return MinedMark{}, false
+	}
+	height := binInt64(bins[minedHeightBin])
+	if height < 0 {
+		height = 0
+	}
+	return MinedMark{
+		BlockHash:    blockHash,
+		BlockHeight:  uint64(height),
+		SubtreeIndex: int(binInt64(bins[minedSubtreeBin])),
+		Path:         path,
+	}, true
+}
+
+// binInt64 reads an integer bin whatever width the client decoded it to.
+func binInt64(v interface{}) int64 {
+	switch n := v.(type) {
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	case int32:
+		return int64(n)
+	case uint64:
+		return int64(n) //nolint:gosec // heights and indices are far below the int64 range
+	case float64:
+		return int64(n)
+	}
+	return 0
 }
 
 // encodeCallbackEntry produces the Aerospike map-shape representation for a
@@ -421,6 +535,64 @@ func (s *aerospikeRegistration) BatchUpdateTTL(txids []string, ttl time.Duration
 		for i, br := range batchRecs {
 			if err := br.BatchRec().Err; err != nil {
 				s.logger.Warn("failed to update TTL (check Aerospike nsup-period config)",
+					logfields.TxID(batchTxids[i]), "error", err)
+			}
+		}
+	}
+	return nil
+}
+
+// BatchMarkMined sets the post-mine TTL and stamps the mined mark on each
+// registration record — the same chunked BatchOperate BatchUpdateTTL spends
+// on the TTL alone, now carrying the four mark bins too, so late registration
+// recovery adds no round trip to the block path. Best-effort like
+// BatchUpdateTTL: failures are logged, and the record then simply carries no
+// mark (a late /watch for it falls back to the pre-recovery behavior).
+func (s *aerospikeRegistration) BatchMarkMined(marks map[string]MinedMark, ttl time.Duration) error {
+	if len(marks) == 0 {
+		return nil
+	}
+	txids := make([]string, 0, len(marks))
+	for txid := range marks {
+		txids = append(txids, txid)
+	}
+
+	wpol := as.NewBatchWritePolicy()
+	wpol.Expiration = uint32(ttl.Seconds())
+
+	for _, chunk := range chunkSlice(txids, aerospikeBatchChunkSize) {
+		batchRecs := make([]as.BatchRecordIfc, 0, len(chunk))
+		batchTxids := make([]string, 0, len(chunk)) // index-aligned with batchRecs
+		for _, txid := range chunk {
+			key, err := as.NewKey(s.client.Namespace(), s.setName, txid)
+			if err != nil {
+				s.logger.Warn("failed to create key for mined mark", logfields.TxID(txid), "error", err)
+				continue
+			}
+			m := marks[txid]
+			ops := []*as.Operation{
+				as.TouchOp(),
+				as.PutOp(as.NewBin(minedBlockBin, m.BlockHash)),
+				as.PutOp(as.NewBin(minedHeightBin, int64(m.BlockHeight))), //nolint:gosec // block heights are far below the int64 range
+				as.PutOp(as.NewBin(minedSubtreeBin, m.SubtreeIndex)),
+				as.PutOp(as.NewBin(minedPathBin, m.Path)),
+			}
+			batchRecs = append(batchRecs, as.NewBatchWrite(wpol, key, ops...))
+			batchTxids = append(batchTxids, txid)
+		}
+		if len(batchRecs) == 0 {
+			continue
+		}
+
+		bp := s.client.BatchPolicy(s.maxRetries, s.retryBaseMs)
+		if err := s.client.Client().BatchOperate(bp, batchRecs); err != nil {
+			s.logger.Warn("batch mined-mark write failed (check Aerospike nsup-period config)",
+				"keys", len(batchRecs), "error", err)
+			continue
+		}
+		for i, br := range batchRecs {
+			if err := br.BatchRec().Err; err != nil {
+				s.logger.Warn("failed to write mined mark (check Aerospike nsup-period config)",
 					logfields.TxID(batchTxids[i]), "error", err)
 			}
 		}
