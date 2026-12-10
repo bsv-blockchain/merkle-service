@@ -186,7 +186,9 @@ func TestRegisterOne_Success(t *testing.T) {
 			t.Errorf("expected txid %s, got %s", goodTxid(), req.TxID)
 		}
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": "ok"}); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
 	}))
 	defer server.Close()
 
@@ -199,7 +201,9 @@ func TestRegisterOne_Success(t *testing.T) {
 func TestRegisterOne_BadRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid txid format"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"error": "invalid txid format"}); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
 	}))
 	defer server.Close()
 
