@@ -13,9 +13,10 @@ a mined mark, and `block.lateRegistrationRecovery` is enabled, the api-server SH
 the registering URL only a `STUMP` message with `blockHash`, `subtreeIndex`
 and the mark's single-tx STUMP bytes inline (`stumpInline`), before the
 registration is stored and outside any store transaction. If that publish
-fails, or does not finish within a bounded wait, nothing SHALL be stored and
-`/watch` SHALL answer 503 and count the failure, so a retry is a late
-registration again and re-runs the recovery. If the publish succeeds but
+fails, or does not finish within the request's deadline (one deadline for all
+late steps of a `/watch`), nothing SHALL be stored and `/watch` SHALL answer
+503 and count the failure, so a retry is a late registration again and
+re-runs the recovery. If the publish succeeds but
 storing fails, `/watch` SHALL answer an error (500, or 429 when the per-txid
 callback cap was reached meanwhile); a retry that succeeds publishes again (a
 duplicate the subscriber handles idempotently). A record already at the cap
@@ -24,21 +25,23 @@ SHALL be refused with 429 before anything is published.
 Only after the registration is stored SHALL the api-server name the subtree
 for that URL. It SHALL read the block's subtree counter. If the count is above
 zero, the block is still being processed: it SHALL add the mark's
-`subtreeIndex` to the URL's expected-STUMP set and read the counter again, and
-if the count is still above zero it SHALL NOT publish a `BLOCK_PROCESSED`:
-the block's own names the subtree. If either read finds zero or less, or no
-counter, it SHALL publish to that URL only a `BLOCK_PROCESSED` message with
-`blockHash` and `expectedSubtreeIndices` equal to the union of the subtree
+`subtreeIndex` to the URL's expected-STUMP set, retrying a failed add a
+bounded number of times, and read the counter again, and if the count is
+still above zero it SHALL NOT publish a `BLOCK_PROCESSED`: the block's own
+names the subtree. If either read finds zero or less, or no counter, it SHALL
+publish to that URL only a `BLOCK_PROCESSED` message with `blockHash` and
+`expectedSubtreeIndices` equal to the union of the subtree
 indices read for the URL in that block and the mark's `subtreeIndex` (a block
 whose last subtree finishes during the add therefore yields both this message
 and the block's own). It SHALL NOT add to the expected-STUMP set of a block
-that is done. If the
-counter or the recorded indices cannot be read it SHALL publish none. If the
+it has read as done. If the counter (after a bounded number of tries) or
+the recorded indices cannot be read it SHALL publish none. If the
 mark changed while the STUMP was being published and more than one mark was
 served, it SHALL do this once per block: for each block a mark was served
 for, with the mark served last for that block. When `block.emitExpectedStumpSet` is
-off, nothing is recorded and the api-server SHALL always publish the
-`BLOCK_PROCESSED`, naming the mark's `subtreeIndex` alone. For a registration
+off, nothing is recorded or read: while the count is above zero the
+api-server SHALL NOT publish a `BLOCK_PROCESSED`, and otherwise it SHALL
+publish one without `expectedSubtreeIndices`. For a registration
 that was not stored it SHALL do none of this. A failure in this step SHALL
 NOT fail `/watch`: it SHALL answer 200, since the registration is stored and
 a retry would no longer be late, and SHALL log and count the failure. For the
@@ -63,6 +66,13 @@ The late messages SHALL set `bypassDedup` and carry `txidSetHash`.
   succeeds and the counter is again read above zero, the URL receives no
   BLOCK_PROCESSED of its own and the block's BLOCK_PROCESSED to that URL names
   the late subtree together with its regular ones
+
+#### Scenario: Registered late with the expected-STUMP set off
+- **WHEN** `block.emitExpectedStumpSet` is off and /watch is called for a txid
+  whose record has a mined mark
+- **THEN** the URL receives the inline STUMP and, while the block is still
+  being processed, no BLOCK_PROCESSED of its own; once the block is done it
+  receives a BLOCK_PROCESSED without `expectedSubtreeIndices`
 
 #### Scenario: Published but not stored
 - **WHEN** the late STUMP is published and storing the registration then
@@ -130,12 +140,13 @@ is enabled.
 - **THEN** regular STUMP messages carry no `txidSetHash`, and their dedup key and `X-Idempotency-Key` are unchanged
 
 ### Requirement: Late /watch keeps the post-mine TTL
-`Add` of a new URL on a record that carries a mined mark SHALL NOT change the
-record's TTL. Every other `Add` keeps its existing TTL behavior.
+`Add` of a new URL that is served from the record's mined mark SHALL NOT
+change the record's TTL. Every other `Add` keeps its existing TTL behavior,
+including one that adds a new URL to a marked record without serving it.
 
 #### Scenario: Add after mining
 - **WHEN** a record carries a mined mark and a post-mine TTL and /watch adds a
-  new URL to it
+  new URL to it, served from the mark
 - **THEN** the record's remaining TTL is unchanged
 
 ### Requirement: Inline STUMP delivery

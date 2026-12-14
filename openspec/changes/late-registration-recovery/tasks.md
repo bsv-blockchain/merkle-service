@@ -77,7 +77,8 @@
       naming the URL's recorded subtrees and the mark's
 - [x] 7.2 store/sql: `serveLate` runs between two transactions, not inside
       one; the second re-checks the row (mark changed, URL present, cap)
-- [x] 7.3 api: `/watch` waits at most 4 s for each late step; the step after
+- [x] 7.3 api: `/watch` bounds its wait for each late step (one shared
+      deadline since 8.2); the step after
       the write runs at most once per block served (with the latest mark for a
       block that was laid out again, and not at all for a block whose
       replacement STUMP could not be queued) and is not canceled by a client
@@ -92,3 +93,23 @@
       row lock (SQLite, Postgres); bounded serve; `Remaining` (SQLite,
       Aerospike)
 - [x] 7.6 docs: a txid whose first registrant arrives late carries no mark
+
+## 8. Second upstream review
+
+- [x] 8.1 latereg: with `block.emitExpectedStumpSet` off, the counter check
+      runs too: no BLOCK_PROCESSED while the block is in flight, and one
+      without `expectedSubtreeIndices` once it is done; a failed add to an
+      in-flight block's expected-STUMP set is tried up to three times
+- [x] 8.2 api: a late URL that could not be listed in the callback URL
+      registry is counted as `publish_failed`; the late steps of a `/watch`
+      share one 8 s deadline from the start of the request; a failed counter
+      read is tried up to three times
+- [x] 8.3 api/cmd: the callback producer is created only with the flag on,
+      by one `Server.SetUpLateRegistration` used by both binaries
+- [x] 8.4 block: a failed post-mark re-read is logged and the lookup's
+      groups are published
+- [x] 8.5 store: on Aerospike only a served late `Add` keeps the post-mine
+      TTL; on Postgres `Add` takes the parent-row lock only when it can serve
+      or the cap is on
+- [x] 8.6 callback: `hashTxIDs` removed in favor of `kafka.TxIDSetHash`
+- [x] 8.7 config: suggest `api.requireWatchAuth` with the flag on

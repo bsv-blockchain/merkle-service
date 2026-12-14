@@ -18,7 +18,9 @@ subtree's expected-STUMP set, and the block's BLOCK_PROCESSED names the
 subtree for that URL. A URL that already had a callback group SHALL keep its
 callback token. It SHALL NOT publish a separate BLOCK_PROCESSED for such a
 URL.
-If that re-read fails the work item SHALL fail so it is re-driven. A
+If that re-read fails the processor SHALL log the failure and publish the
+callback groups from the lookup; registrations that landed between the
+lookup and the mark write are then not served. A
 `/reprocess` (URL-scoped) run SHALL only set the TTL: it SHALL NOT write marks
 and SHALL NOT re-read.
 
@@ -37,7 +39,9 @@ and SHALL NOT re-read.
 
 #### Scenario: Re-read failure
 - **WHEN** the post-mark re-read fails
-- **THEN** the work item fails and is re-driven; nothing is acknowledged
+- **THEN** the URLs the lookup matched still receive their STUMPs and the
+  block's BLOCK_PROCESSED; a registration that landed between the lookup and
+  the mark write is not served and needs `/reprocess`
 
 #### Scenario: Reprocess leaves marks alone
 - **WHEN** a `/reprocess` run finds registered txids

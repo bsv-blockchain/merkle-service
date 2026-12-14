@@ -21,7 +21,10 @@ memory. And `/watch`'s `Add` reads the record (CAS loop) before writing.
   received in time, at a cost independent of block size.
 - No additional write round trip on the block path (one extra BatchGet per
   subtree for the re-read in 5), and no additional round trip on a `/watch`
-  that is not late.
+  that is not late on Aerospike (the mark comes with the `Get` the CAS loop
+  already does). On SQL `Add` reads the mark columns by primary key, under
+  the Postgres row lock only when the call can serve or the per-txid cap is
+  on; with the flag off on the subtree worker nothing writes new marks.
 - No change required in arcade: a STUMP and a BLOCK_PROCESSED to a single URL
   are the shapes `/reprocess` already delivers.
 - Close the race between the registration lookup and the mark write.
@@ -92,15 +95,17 @@ only when the block's last subtree has been counted:
   re-read in 5 runs, so the registrations it finds are folded into the
   subtree's regular callback groups. No late message is produced on this path.
 - **`/watch`.** Before the registration is stored, send the inline STUMP
-  only (`latereg.PublishStump`). After it is stored (`latereg.Complete`): read
-  the block's subtree counter (`SubtreeCounterStore.Remaining`, which does not
-  change the count). Above zero, add the subtree index to the URL's
-  expected-STUMP set and read the counter again; if it is still above zero,
+  only (`latereg.PublishStump`). After it is stored (`latereg.Complete`):
+  read the block's subtree counter (`SubtreeCounterStore.Remaining`, which
+  does not change the count). Above zero, add the subtree index to the URL's
+  expected-STUMP set (up to three tries: the block's message is then the only
+  one that names the subtree) and read the counter again; if it is still
+  above zero,
   the block's BLOCK_PROCESSED is still to come and reads the set after the
   add, so nothing more is sent. Otherwise (drained — also during the add —
   or gone) the URL gets a BLOCK_PROCESSED naming the indices recorded for it
-  in that block and the mark's. For a block that is done nothing is added to
-  the set: the message names the subtree itself, and an entry would stay
+  in that block and the mark's. For a block read as done nothing is added to
+  the set (an add can still race the block's last subtree, as any add can): the message names the subtree itself, and an entry would stay
   behind for a later `/reprocess` to inherit — possibly under another
   subtree layout, where no STUMP could ever satisfy it.
 
@@ -129,9 +134,12 @@ regenerate (if the replacement's STUMP could not be queued, that block gets
 no hand-over from this request). If the
 counter or the URL's recorded subtrees cannot be read, no BLOCK_PROCESSED is
 sent: one naming the mark's subtree alone could let the subscriber finalize
-the block without the others. With `block.emitExpectedStumpSet` off nothing is recorded or
-read, the block's BLOCK_PROCESSED cannot name the subtree, and `/watch`
-always sends the BLOCK_PROCESSED naming the mark's subtree after the write.
+the block without the others. With `block.emitExpectedStumpSet` off nothing
+is recorded or read and no BLOCK_PROCESSED from `/watch` carries an expected
+set. The timing is the same: while the block is in flight only the STUMP
+goes out, and the block's own BLOCK_PROCESSED, which then carries no set
+either, lets the subscriber build from every STUMP it holds for the block;
+once the block is done the URL gets a BLOCK_PROCESSED without a set.
 
 Limits of the hand-over to the block's BLOCK_PROCESSED:
 
@@ -142,7 +150,9 @@ Limits of the hand-over to the block's BLOCK_PROCESSED:
 - The block's BLOCK_PROCESSED goes to the URLs in the callback URL registry,
   where `/watch` lists a URL only after storing its registration, and it is
   subject to the delivery dedup check. A URL that is not in the registry when
-  the block finishes, or one that already received a BLOCK_PROCESSED for the
+  the block finishes (its listing failed, which a late `/watch` counts as
+  `publish_failed`, or the registry disabled it because its callbacks keep
+  failing), or one that already received a BLOCK_PROCESSED for the
   block from a `/reprocess`, gets the STUMP without a BLOCK_PROCESSED — for
   the late txid, the outcome without this change.
 - Two overlapping `/watch` calls for the same txid and URL (a client retry
@@ -185,10 +195,14 @@ which is the pre-change behavior.
 Because a URL already present is not late, a failed serve must not leave the
 URL behind, so the late STUMP is published before the URL is written: if that
 publish fails nothing is stored and `/watch` answers 503, and the client's
-retry is late again. `/watch` waits at most 4 s for it (and again for the
-hand-over after the write), so a broker that does not answer cannot hold the
-request open; a publish that still lands after that is the "served but not
-stored" case below.
+retry is late again. The late steps of one `/watch` — this publish, a
+repeat one if the mark changes, and the hand-over after the write — share
+one deadline, 8 s from the start of the request, so a broker that does not
+answer cannot by itself hold the request past the server's 10 s write
+timeout. The registration's own store calls are not part of the budget; when
+they are slow, less of it is left for the hand-over, and a hand-over cut
+short is counted as `publish_failed`. A publish that still lands after the
+deadline is the "served but not stored" case below.
 
 On Aerospike the serve runs between the CAS loop's `Get` and `Put`. On SQL it
 runs between two transactions: the one that reads the mark ends without
@@ -217,12 +231,18 @@ at the cap is refused before anything is published.
 `Add`'s update path writes `Expiration 0`, which Aerospike reads as "namespace
 default-ttl"; the shipped `aerospike.conf` sets `default-ttl 0`, never expire.
 For a re-watch that re-arm is wanted — the record must outlive the post-mine
-TTL until the tx is mined again — and is kept as is. A late `Add` (new URL on
-a marked record) instead uses `TTLDontUpdate`, so serving late registrations
-does not turn their records permanent. Record creation keeps the namespace
-default. The SQL backend never touches `expires_at` in `Add` (re-arming there
-is bsv-blockchain/merkle-service#281); it probes the URL when the row is
-mined so the late/not-late rule and the mark drop hold the same way.
+TTL until the tx is mined again — and is kept as is. A late `Add` served
+from the mark instead uses `TTLDontUpdate`, so serving late registrations
+does not turn their records permanent. A new URL on a marked record that is
+not served (serving off on that api-server) re-arms like any other update,
+since only its stored registration lets a later `/reprocess` find it, and
+drops the mark, which would otherwise outlive its post-mine TTL. Record
+creation keeps the namespace default. The SQL backend never touches
+`expires_at` in `Add` (re-arming there is bsv-blockchain/merkle-service#281);
+it probes the URL when the row is mined so the late/not-late rule and the
+re-watch's mark drop hold the same way. A new URL that is not served leaves
+the row's mark and expiry as they are: without a re-arm the mark still ends
+with the row.
 
 ### 7. One flag, default off
 
@@ -235,7 +255,9 @@ dedup the old way), so the rollout order is callback-delivery, then enable the
 flag on api-server and subtree-worker. The all-in-one binary upgrades
 atomically and can enable it at once. With the flag off nothing changes on the
 wire: regular STUMPs carry no `txidSetHash`, so delivery dedup keys and
-`X-Idempotency-Key` are what they were before this change.
+`X-Idempotency-Key` are what they were before this change. The API creates no
+callback producer then either, so the callback topic is not a new startup
+dependency.
 
 ## Risks / Trade-offs
 
@@ -246,7 +268,10 @@ wire: regular STUMPs carry no `txidSetHash`, so delivery dedup keys and
   cannot resolve `StumpInline`-only messages).
 - `/watch` is unauthenticated by default; the mark exposes only the registered
   txid's own merkle path, which is public chain data and was already obtainable
-  by registering in time.
+  by registering in time. With the flag on, a `/watch` for a recently mined,
+  marked txid makes callbacks go out at once (before, nothing went out until
+  the next block), so `config.yaml` suggests `api.requireWatchAuth` alongside
+  it.
 
 ### 8. Dedup identity, retries and failure handling (review fixes)
 
@@ -262,15 +287,17 @@ URL's registrant txids at lookup) share a key only when they serve the same
 txid set, identical retries still dedup, and a retry whose set grew is
 delivered.
 
-With retries safe, a failed post-mark re-read fails the work item instead of
-being logged, and `/watch` answers 503 when a late registration's STUMP
-cannot be queued (arcade retries non-permanent failures; `Add` is
-idempotent).
+A failed post-mark re-read is logged and the groups from the lookup are
+published: the URLs the lookup matched must not lose their STUMPs over a read
+that only serves the in-between registrations, which fall back to
+`/reprocess`. `/watch` answers 503 when a late registration's STUMP cannot be
+queued (arcade retries non-permanent failures; `Add` is idempotent).
 `/reprocess` no longer writes marks: a one-URL re-emit must not overwrite a
 live mark with a block that lost a reorg. On Postgres the mark is read under
 `SELECT ... FOR UPDATE` so a worker's mark write cannot slip between the mark
-read and the URL insert of one transaction, and marks are written set-wise in
-chunks rather than one row per round trip.
+read and the URL insert of one transaction (only when the call can serve or
+the per-txid cap is on; otherwise `Add` takes no lock, as before), and marks
+are written set-wise in chunks rather than one row per round trip.
 
 The mark write itself stays best-effort, like the TTL write it rides on:
 failing the work item on a mark-write error would turn a store

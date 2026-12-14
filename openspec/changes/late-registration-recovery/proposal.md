@@ -38,10 +38,11 @@ hand at zero additional round trips.
 - `/watch` on a record with a mark publishes, to the registering URL only, a
   `STUMP` carrying the path inline (new `CallbackTopicMessage.StumpInline`),
   before the URL is written. After the write, if the block is still being
-  processed (new `SubtreeCounterStore.Remaining`), the subtree joins the
-  URL's expected-STUMP set and the block's own `BLOCK_PROCESSED` follows;
-  otherwise the URL is sent a `BLOCK_PROCESSED` whose
-  `expectedSubtreeIndices` are its subtrees in that block.
+  processed (new `SubtreeCounterStore.Remaining`), the block's own
+  `BLOCK_PROCESSED` follows, and with `block.emitExpectedStumpSet` on the
+  subtree first joins the URL's expected-STUMP set; otherwise the URL is
+  sent a `BLOCK_PROCESSED` whose `expectedSubtreeIndices`, with the set on,
+  are its subtrees in that block.
   The late messages set `BypassDedup`. callback-delivery prefers `StumpInline`
   over `StumpRef`.
 - Only a URL the record does not yet hold counts as late: a URL watching the
@@ -51,7 +52,7 @@ hand at zero additional round trips.
 - The late STUMP is published before the URL is written. If it cannot be
   queued, nothing is stored and `/watch` answers 503, so the retry is late
   again. On SQL the publish runs between two transactions, not inside one.
-- A late `Add` (new URL on a marked record) keeps the record's TTL
+- A late `Add` served from the mark keeps the record's TTL
   (`TTLDontUpdate`). Otherwise the update path's Expiration 0 = namespace
   default-ttl = never expire in the shipped `aerospike.conf` would make every
   late-registered record permanent.
@@ -64,9 +65,10 @@ hand at zero additional round trips.
   late-registration callbacks and regular callbacks never suppress each other,
   and a re-driven work item whose registrant set grew is delivered. With the
   flag off no delivery key changes.
-- `/watch` answers 503 when a late registration's STUMP cannot be queued; `/reprocess`
-  does not write marks; a failed post-mark re-read fails the work item; on
-  Postgres the mark is read under the row lock and marks are written set-wise.
+- `/watch` answers 503 when a late registration's STUMP cannot be queued; `/reprocess` does not write marks; a failed post-mark
+  re-read is logged and the lookup's groups are published; on Postgres the
+  mark is read under the row lock when the call can serve or the cap is on,
+  and marks are written set-wise.
 
 ## Capabilities
 

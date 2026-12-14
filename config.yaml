@@ -499,8 +499,8 @@ block:
   # after the registration is stored, a BLOCK_PROCESSED to that URL only once
   # the block is done (while the block is still being processed the subtree
   # joins the URL's expected-STUMP set instead and the block's own
-  # BLOCK_PROCESSED follows; with emitExpectedStumpSet off, the
-  # BLOCK_PROCESSED to that URL is always sent).
+  # BLOCK_PROCESSED follows; with emitExpectedStumpSet off, no BLOCK_PROCESSED
+  # from here carries an expected set).
   # Not covered: a txid nobody had registered when its subtree was processed
   # carries no mark, so its first registrant, if late, is not served and still
   # needs /reprocess.
@@ -509,6 +509,8 @@ block:
   # understands stumpInline and txidSetHash (an older one would POST a STUMP
   # without proof bytes). The all-in-one binary upgrades atomically and can
   # enable it at once. While it is off, callback delivery keys are unchanged.
+  # With it on, a /watch for a recently mined, marked txid makes callbacks go
+  # out at once, so consider api.requireWatchAuth: true alongside it.
   # Env: BLOCK_LATE_REGISTRATION_RECOVERY
   lateRegistrationRecovery: false
 
