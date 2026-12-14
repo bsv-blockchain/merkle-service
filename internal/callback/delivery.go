@@ -3,7 +3,6 @@ package callback
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1326,7 +1325,7 @@ func buildIdempotencyKey(msg *kafka.CallbackTopicMessage) string {
 		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg) + ":STUMP"
 	}
 	if len(msg.TxIDs) > 0 {
-		return hashTxIDs(msg.TxIDs) + ":" + string(msg.Type)
+		return kafka.TxIDSetHash(msg.TxIDs) + ":" + string(msg.Type)
 	}
 	if msg.TxID != "" {
 		return msg.TxID + ":" + string(msg.Type)
@@ -1343,7 +1342,7 @@ func dedupKeyForMessage(msg *kafka.CallbackTopicMessage) string {
 		return withSetHash(msg.BlockHash+":"+strconv.Itoa(msg.SubtreeIndex), msg)
 	}
 	if len(msg.TxIDs) > 0 {
-		return hashTxIDs(msg.TxIDs)
+		return kafka.TxIDSetHash(msg.TxIDs)
 	}
 	return msg.TxID
 }
@@ -1359,15 +1358,6 @@ func withSetHash(key string, msg *kafka.CallbackTopicMessage) string {
 		return key
 	}
 	return key + ":" + msg.TxIDSetHash
-}
-
-// hashTxIDs produces a stable hash of a txid set for use as dedup/idempotency keys.
-func hashTxIDs(txids []string) string {
-	sorted := make([]string, len(txids))
-	copy(sorted, txids)
-	sort.Strings(sorted)
-	h := sha256.Sum256([]byte(strings.Join(sorted, ",")))
-	return hex.EncodeToString(h[:8])
 }
 
 // maxConnsPerHostOrDefault returns v or 32 when v <= 0.

@@ -901,7 +901,7 @@ func TestBuildIdempotencyKey(t *testing.T) {
 				Type:  kafka.CallbackSeenOnNetwork,
 				TxIDs: []string{"tx1", "tx2"},
 			},
-			expected: hashTxIDs([]string{"tx1", "tx2"}) + ":SEEN_ON_NETWORK",
+			expected: kafka.TxIDSetHash([]string{"tx1", "tx2"}) + ":SEEN_ON_NETWORK",
 		},
 		{
 			name: "batched TxIDs hash is order-independent",
@@ -909,7 +909,7 @@ func TestBuildIdempotencyKey(t *testing.T) {
 				Type:  kafka.CallbackSeenOnNetwork,
 				TxIDs: []string{"tx2", "tx1"},
 			},
-			expected: hashTxIDs([]string{"tx1", "tx2"}) + ":SEEN_ON_NETWORK",
+			expected: kafka.TxIDSetHash([]string{"tx1", "tx2"}) + ":SEEN_ON_NETWORK",
 		},
 		{
 			name: "scalar SEEN_ON_NETWORK uses txid",
@@ -986,7 +986,7 @@ func TestDedupKeyForMessage(t *testing.T) {
 				Type:  kafka.CallbackSeenOnNetwork,
 				TxIDs: []string{"tx1", "tx2"},
 			},
-			expected: hashTxIDs([]string{"tx1", "tx2"}),
+			expected: kafka.TxIDSetHash([]string{"tx1", "tx2"}),
 		},
 		{
 			name: "empty txid and txids returns empty",
