@@ -371,12 +371,14 @@ func ProcessBlockSubtree(
 		}
 		current, err := batchGetWithSem(ctx, markedTxids, regStore, batchSem)
 		if err != nil {
-			// A registration that committed before the mark was written has
-			// already been told "not mined" by /watch; this re-read is its
-			// only route to a callback. Fail the work item so it is
-			// re-driven — nothing has been published on this attempt yet,
-			// and marks and TTLs are idempotent.
-			return nil, fmt.Errorf("re-reading registrations after mined mark for subtree %s in block %s: %w", subtreeHash, blockHash, err)
+			// Publish what the lookup found: the URLs it matched must not
+			// lose their STUMPs over a read that only serves the
+			// registrations that landed between the lookup and the mark
+			// write. Those fall back to /reprocess, as they did before late
+			// registration recovery.
+			logger.Warn("could not re-read registrations after the mined mark; registrations that landed during processing are not served",
+				logfields.SubtreeHash(subtreeHash), logfields.BlockHash(blockHash), logfields.TxIDCount(len(markedTxids)), "error", err)
+			current = nil
 		}
 		grown := make(map[string]struct{})
 		for txid, entries := range current {

@@ -3,7 +3,6 @@ package block
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -308,24 +307,39 @@ func TestProcessBlockSubtree_ReprocessKeepsTTLOnlyPath(t *testing.T) {
 	}
 }
 
-// TestProcessBlockSubtree_ReReadFailureIsAnError: a registration that landed
-// mid-processing has already been told "not mined" by /watch, so a failed
-// re-read must fail the work item (re-driven) instead of acking silently.
-func TestProcessBlockSubtree_ReReadFailureIsAnError(t *testing.T) {
+// TestProcessBlockSubtree_ReReadFailureKeepsTheLookupsGroups: the post-mark
+// re-read only serves registrations that landed during processing. When it
+// fails, the URLs the lookup matched still get their STUMPs; only the
+// in-between registrations go unserved (they need /reprocess, as before late
+// registration recovery).
+func TestProcessBlockSubtree_ReReadFailureKeepsTheLookupsGroups(t *testing.T) {
 	f := newLateFixture(t)
 	regStore := &lateRegStore{
-		byTxID:    map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLA}}},
+		byTxID:    map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLA, Token: lateTokA}}},
+		lateExtra: map[string][]store.CallbackEntry{f.txids[1]: {{URL: lateURLC}}},
 		failGetAt: 2,
 	}
-	_, err := ProcessBlockSubtree(
+	result, err := ProcessBlockSubtree(
 		context.Background(),
 		f.subtreeHash, 42, "blk-late", 7, f.server.URL,
 		datahub.NewClient(5, 0, testLogger()),
 		f.subtrees, regStore, nil, nil,
 		1800, true, "", "", nil, testLogger(),
 	)
-	if !errors.Is(err, errLateGet) {
-		t.Fatalf("ProcessBlockSubtree error = %v, want the re-read failure", err)
+	if err != nil {
+		t.Fatalf("ProcessBlockSubtree error = %v, want the lookup's groups despite the failed re-read", err)
+	}
+	if regStore.gets != 2 {
+		t.Fatalf("BatchGet called %d times, want 2 (lookup + failed re-read)", regStore.gets)
+	}
+	if got := result.CallbackGroups[lateURLA]; !slices.Equal(got, []string{f.txids[1]}) || result.CallbackTokens[lateURLA] != lateTokA {
+		t.Errorf("group A = %v (token %q), want leaf 1 with %q", got, result.CallbackTokens[lateURLA], lateTokA)
+	}
+	if !bytes.Equal(result.Stumps[lateURLA], stumpFor(t, f.rawBytes, 42, map[int]string{1: f.txids[1]})) {
+		t.Error("STUMP for A differs from one built independently over leaf 1")
+	}
+	if _, ok := result.CallbackGroups[lateURLC]; ok || result.LateRegistrations != 0 {
+		t.Errorf("C served without a re-read (late=%d)", result.LateRegistrations)
 	}
 }
 

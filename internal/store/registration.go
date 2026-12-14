@@ -96,6 +96,9 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 // Get and its Put, and the Put happens only if it succeeded. The mark comes
 // from that Get, so a late registration costs no extra round trip to detect.
 // A URL already present is not late and drops the mark (see the interface).
+// A new URL written without a serve (serveLate nil) re-arms the record (see
+// TTL below), so it drops the mark too: a re-armed mark would outlive its
+// post-mine TTL.
 //
 // Storage shape: callbacksBin holds an Aerospike CDT list of map entries
 // {u: url, t: token}. Set-semantics (one entry per URL) are enforced via a
@@ -116,12 +119,12 @@ func (s *aerospikeRegistration) Add(txid, callbackURL, callbackToken string) err
 // EXPECT_GEN_EQUAL. A concurrent writer that wins our race trips
 // GENERATION_ERROR / KEY_EXISTS_ERROR and we re-read and re-decide.
 //
-// TTL: a late registration (a new URL on a mined record) keeps the record's
-// post-mine TTL (TTLDontUpdate). Every other write uses Expiration 0, the
-// namespace default-ttl (never expire in the shipped aerospike.conf): a new
-// record, a new URL before mining, and a URL watching the txid again — the
-// last re-arms a mined record so a reorged tx is still watched when it is
-// mined again past the post-mine TTL.
+// TTL: a late registration served from the mark keeps the record's post-mine
+// TTL (TTLDontUpdate). Every other write uses Expiration 0, the namespace
+// default-ttl (never expire in the shipped aerospike.conf): a new record, a
+// new URL before mining, a new URL on a mined record that is not served, and
+// a URL watching the txid again — the last re-arms a mined record so a
+// reorged tx is still watched when it is mined again past the post-mine TTL.
 func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(MinedMark) error) (bool, error) {
 	key, err := as.NewKey(s.client.Namespace(), s.setName, txid)
 	if err != nil {
@@ -208,24 +211,29 @@ func (s *aerospikeRegistration) AddServingLate(txid, callbackURL, callbackToken 
 			wp.RecordExistsAction = as.UPDATE
 			wp.GenerationPolicy = as.EXPECT_GEN_EQUAL
 			wp.Generation = generation
-			// A new URL on a mined record is a late registration: it is served
-			// from the mark, so keep the post-mine TTL the block path set
-			// (Expiration 0 would mean the namespace default-ttl, never-expire
-			// in the shipped aerospike.conf). Every other update re-arms the
-			// record as before — in particular a URL watching the txid again,
-			// which is how a subscriber follows its tx after a reorg.
-			if late || served != nil {
+			// A late registration this call served from the mark keeps the
+			// post-mine TTL the block path set (Expiration 0 would mean the
+			// namespace default-ttl, never-expire in the shipped
+			// aerospike.conf). Every other update re-arms the record as
+			// before — in particular a URL watching the txid again, which is
+			// how a subscriber follows its tx after a reorg, and a new URL on
+			// a mined record that was not served (serving switched off on this
+			// api-server), which may still need a /reprocess to find it.
+			if served != nil {
 				wp.Expiration = as.TTLDontUpdate
 			}
 		}
 
 		bins := as.BinMap{callbacksBin: next}
-		if found && mined && served == nil {
-			// A URL already on a mined record watching again is following its
-			// tx after a reorg, so the mark may name an orphaned block. Drop it
-			// along with the re-arm; the next mine stamps a fresh one. Not
-			// after a serve: then this call is the late registration, and a
-			// concurrent identical /watch stored the URL between attempts.
+		if mined && served == nil {
+			// The record is re-armed without a serve. A URL already on it
+			// watching again is following its tx after a reorg, so the mark
+			// may name an orphaned block; a new URL here means serving is off
+			// on this api-server, and a re-armed mark would outlive its
+			// post-mine TTL. Drop it either way; the next mine stamps a fresh
+			// one. Not after a serve: then this call is the late registration,
+			// and a concurrent identical /watch stored the URL between
+			// attempts.
 			for _, b := range []string{minedBlockBin, minedHeightBin, minedSubtreeBin, minedPathBin} {
 				bins[b] = nil
 			}

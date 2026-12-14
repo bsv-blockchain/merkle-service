@@ -65,13 +65,13 @@ const addServeMaxAttempts = 5
 // URL ends up not registered in that case, when the write itself fails, and
 // when the mark keeps changing for addServeMaxAttempts passes.
 //
-// Concurrency: on Postgres readMinedMark takes a SELECT ... FOR UPDATE on the
-// parent `registrations` row, held to commit, so two concurrent Add calls for
-// the same txid can't both observe count == max-1 and both succeed, and a
-// subtree worker's mined-mark write cannot slip between the mark read and the
-// URL insert of one transaction (it either waits for this commit, so its
-// post-mark re-read sees the URL, or committed first, so the mark read sees
-// it). On SQLite the database serializes writers globally (BEGIN IMMEDIATE in
+// Concurrency: on Postgres, when the cap is on or serveLate is set,
+// readMinedMark takes a SELECT ... FOR UPDATE on the parent `registrations`
+// row, held to commit, so two concurrent Add calls for the same txid can't
+// both observe count == max-1 and both succeed, and a subtree worker's
+// mined-mark write cannot slip between the mark read and the URL insert of
+// one transaction (it either waits for this commit, so its post-mark re-read
+// sees the URL, or committed first, so the mark read sees it). On SQLite the database serializes writers globally (BEGIN IMMEDIATE in
 // the driver), so the count-then-insert pair is already atomic without an
 // explicit lock.
 func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(storepkg.MinedMark) error) (bool, error) {
@@ -126,7 +126,14 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 		return false, nil, false, fmt.Errorf("insert registration: %w", err)
 	}
 
-	mark, mined, markErr := s.readMinedMark(ctx, tx, txid)
+	// The parent-row lock (Postgres) is only needed for the cap's count +
+	// insert and, when this call can serve, against the subtree worker's mark
+	// write (see the concurrency note on AddServingLate); with neither, Add
+	// takes no lock, as before late registration recovery. Without it, an
+	// insert that straddles a worker's mark write and post-mark re-read is
+	// not folded by the worker either; with serving off it then needs
+	// /reprocess, as before.
+	mark, mined, markErr := s.readMinedMark(ctx, tx, txid, canServe || s.maxCallbacksPerTxID > 0)
 	if markErr != nil {
 		return false, nil, false, markErr
 	}
@@ -135,9 +142,10 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 	// that is already registered is not a late registration,
 	// e.g. a subscriber watching its tx again after a reorg.
 	if s.maxCallbacksPerTxID > 0 || mined {
-		// The parent row is already locked on Postgres (readMinedMark above),
-		// so the count + insert below race safely against concurrent
-		// registrations for the same txid.
+		// With the cap on (or when this call can serve) the parent row is
+		// already locked on Postgres (readMinedMark above), so the count +
+		// insert below race safely against concurrent registrations for the
+		// same txid.
 
 		// Idempotency probe: if the URL is already registered, re-adding is
 		// a no-op for the count check (regardless of the cap). The token is
@@ -222,18 +230,18 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 }
 
 // readMinedMark reads the mined mark columns of a registrations row inside
-// the caller's transaction. mined is false when the row has no mark.
-func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (storepkg.MinedMark, bool, error) {
-	// Postgres: lock the row for the rest of the transaction (see the
-	// concurrency note on AddServingLate). SQLite serializes writers
-	// globally, so no lock is needed there.
-	lock := ""
-	if isPostgres(s.d) {
-		lock = " FOR UPDATE"
+// the caller's transaction. mined is false when the row has no mark. With
+// lock set, Postgres locks the row for the rest of the transaction (see the
+// concurrency note on AddServingLate); SQLite serializes writers globally, so
+// no lock is needed there.
+func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string, lock bool) (storepkg.MinedMark, bool, error) {
+	forUpdate := ""
+	if lock && isPostgres(s.d) {
+		forUpdate = " FOR UPDATE"
 	}
 	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
 		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s%s",
-		s.d.placeholder(1), lock,
+		s.d.placeholder(1), forUpdate,
 	)
 	var (
 		blockHash sql.NullString

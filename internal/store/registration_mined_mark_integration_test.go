@@ -118,6 +118,46 @@ func TestRegistrationStore_MinedMark_SameURLAgainReArms(t *testing.T) {
 	}
 }
 
+// TestRegistrationStore_NewURLNotServed_ReArms: with serving off on the
+// api-server (serveLate nil) a new URL on a mined record is reported late but
+// is not served, so it re-arms the record as before late registration
+// recovery: keeping the post-mine TTL would let the record expire before a
+// /reprocess could find the URL.
+func TestRegistrationStore_NewURLNotServed_ReArms(t *testing.T) {
+	client := newAerospikeClient(t)
+	setName := uniqueSet(t, "reg_unserved")
+	regStore := store.NewRegistrationStore(client, setName, 3, 100, 0, slog.Default())
+
+	txid := "abababababababababababababababababababababababababababababababab"
+	if err := regStore.Add(txid, "https://a.example/cb", "tok-a"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	mark := store.MinedMark{BlockHash: "blk", BlockHeight: 1, Path: []byte{1}}
+	if err := regStore.BatchMarkMined(map[string]store.MinedMark{txid: mark}, 30*time.Minute); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	if late, err := regStore.AddServingLate(txid, "https://b.example/cb", "tok-b", nil); err != nil || !late {
+		t.Fatalf("new URL with serving off = late %v, err %v; want true, nil", late, err)
+	}
+
+	key, err := as.NewKey("test", setName, txid)
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+	rec, err := client.Client().GetHeader(nil, key)
+	if err != nil {
+		t.Fatalf("GetHeader: %v", err)
+	}
+	if rec.Expiration <= 1800 {
+		t.Errorf("record TTL after an unserved new URL = %d s, want re-armed past the 1800 s post-mine TTL", rec.Expiration)
+	}
+	// The re-arm dropped the mark: kept, it would outlive its post-mine TTL
+	// and could later serve an orphaned block's proof.
+	if late, err := regStore.AddServingLate(txid, "https://c.example/cb", "", func(store.MinedMark) error { return nil }); err != nil || late {
+		t.Fatalf("new URL after the unserved one = late %v, err %v; want false (mark dropped), nil", late, err)
+	}
+}
+
 // TestRegistrationStore_FailedServeStoresNothing: when serving a late
 // registration fails (the API's publish), nothing is written, so the retry is
 // served as late again and the post-mine TTL is kept throughout.
