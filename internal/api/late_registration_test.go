@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/bsv-blockchain/merkle-service/internal/config"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/store"
 )
 
@@ -28,11 +31,16 @@ type capturingPublisher struct {
 	// failCall, when > 0, fails that publish call only (1-based).
 	failCall int
 	calls    int
+	// deadlines are the context deadlines of the publish calls.
+	deadlines []time.Time
 }
 
 func (c *capturingPublisher) PublishBatch(ctx context.Context, entries []kafka.BatchEntry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if d, ok := ctx.Deadline(); ok {
+		c.deadlines = append(c.deadlines, d)
+	}
 	if err := ctx.Err(); err != nil {
 		return err // like the Kafka client, which fails an unsent record whose context is done
 	}
@@ -86,8 +94,9 @@ func lateWatchBody() string {
 
 // TestHandleWatch_MinedTxidServedFromMark: a /watch for a txid whose record
 // carries a mined mark is answered 200 and the registering URL is sent one
-// STUMP (the mark's path, inline) and one BLOCK_PROCESSED for that subtree,
-// both bypassing delivery dedup.
+// STUMP (the mark's path, inline) and, the block being done, one
+// BLOCK_PROCESSED, both bypassing delivery dedup. Without an expected-STUMP
+// set (block.emitExpectedStumpSet off) the BLOCK_PROCESSED names no subtrees.
 func TestHandleWatch_MinedTxidServedFromMark(t *testing.T) {
 	pub := &capturingPublisher{}
 	router := newLateRegRouter(&fakeRegStore{mark: lateMark, mined: true}, pub, true)
@@ -113,8 +122,8 @@ func TestHandleWatch_MinedTxidServedFromMark(t *testing.T) {
 			}
 		case kafka.CallbackBlockProcessed:
 			sawProcessed = true
-			if len(m.ExpectedSubtreeIndices) != 1 || m.ExpectedSubtreeIndices[0] != 7 {
-				t.Errorf("BLOCK_PROCESSED expected set = %v, want [7]", m.ExpectedSubtreeIndices)
+			if m.ExpectedSubtreeIndices != nil {
+				t.Errorf("BLOCK_PROCESSED expected set = %v, want none with the set off", m.ExpectedSubtreeIndices)
 			}
 		case kafka.CallbackSeenOnNetwork, kafka.CallbackSeenMultipleNodes:
 			t.Errorf("unexpected SEEN message type %q", m.Type)
@@ -530,4 +539,139 @@ func TestHandleWatch_RepeatPublishFailsForAStoredURL(t *testing.T) {
 			t.Errorf("expected-STUMP set = %v, want [9] untouched: the old layout's index is superseded", expected.indices)
 		}
 	})
+}
+
+// TestHandleWatch_SetOff_LateWhileBlockInFlight_StumpOnly:
+// block.emitExpectedStumpSet off and the block still being processed. The
+// URL gets the STUMP only: the block's own BLOCK_PROCESSED, which carries no
+// expected set then, follows, and the subscriber builds from every STUMP it
+// holds for the block. A BLOCK_PROCESSED now could let it finalize the block
+// before its other STUMPs arrive.
+func TestHandleWatch_SetOff_LateWhileBlockInFlight_StumpOnly(t *testing.T) {
+	pub := &capturingPublisher{}
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	s := &Server{
+		regStore: rs, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK || len(rs.added) != 1 {
+		t.Fatalf("code %d, stored %d; want 200 and the registration stored", w.Code, len(rs.added))
+	}
+	if msgs := pub.decoded(t); len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump {
+		t.Fatalf("published %+v, want the STUMP only while the block is in flight", msgs)
+	}
+}
+
+// TestHandleWatch_SetOff_LateAfterBlockDone_BlockProcessedWithoutASet:
+// block.emitExpectedStumpSet off and the block done. The URL gets the STUMP
+// and a BLOCK_PROCESSED that, like every BLOCK_PROCESSED while the switch is
+// off, carries no expected set.
+func TestHandleWatch_SetOff_LateAfterBlockDone_BlockProcessedWithoutASet(t *testing.T) {
+	pub := &capturingPublisher{}
+	s := &Server{
+		regStore: &fakeRegStore{mark: lateMark, mined: true}, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateCounter: &lateCounter{},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	msgs := pub.decoded(t)
+	if len(msgs) != 2 || msgs[0].Type != kafka.CallbackStump || msgs[1].Type != kafka.CallbackBlockProcessed {
+		t.Fatalf("published %+v, want STUMP then BLOCK_PROCESSED", msgs)
+	}
+	if msgs[1].ExpectedSubtreeIndices != nil {
+		t.Errorf("BLOCK_PROCESSED expected set = %v, want none with the set off", msgs[1].ExpectedSubtreeIndices)
+	}
+}
+
+// lateURLRegistry is a CallbackURLRegistry whose adds return addErr.
+type lateURLRegistry struct{ addErr error }
+
+func (r *lateURLRegistry) Add(string, string) error              { return r.addErr }
+func (*lateURLRegistry) GetAll() ([]store.CallbackEntry, error)  { return nil, nil }
+func (*lateURLRegistry) RecordFailure(string, int) (bool, error) { return false, nil }
+
+// TestHandleWatch_LateStepsShareOneDeadline: the STUMP before the store write
+// and the hand-over after it run against one deadline counted from the start
+// of the request, so together they stay within the server's WriteTimeout.
+func TestHandleWatch_LateStepsShareOneDeadline(t *testing.T) {
+	pub := &capturingPublisher{}
+	s := &Server{
+		regStore: &fakeRegStore{mark: lateMark, mined: true}, lateRegistrationEnabled: true, callbackProducer: pub,
+		lateCounter: &lateCounter{},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	start := time.Now()
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	end := time.Now()
+	if len(pub.deadlines) != 2 {
+		t.Fatalf("saw %d publish deadlines, want 2 (STUMP and BLOCK_PROCESSED)", len(pub.deadlines))
+	}
+	if !pub.deadlines[0].Equal(pub.deadlines[1]) {
+		t.Errorf("publish deadlines %v and %v differ, want one shared deadline", pub.deadlines[0], pub.deadlines[1])
+	}
+	if d := pub.deadlines[0]; d.Before(start.Add(defaultLateServeTimeout)) || d.After(end.Add(defaultLateServeTimeout)) {
+		t.Errorf("deadline %v is not %v after the request (%v to %v)", d, defaultLateServeTimeout, start, end)
+	}
+}
+
+// TestSetUpLateRegistration_OffCreatesNothing: with
+// block.lateRegistrationRecovery off (the default) no callback producer is
+// created, so the callback topic is not a startup dependency of the API.
+func TestSetUpLateRegistration_OffCreatesNothing(t *testing.T) {
+	s := &Server{}
+	closeLate, err := s.SetUpLateRegistration(&config.Config{}, &store.Registry{}, nil)
+	if err != nil {
+		t.Fatalf("SetUpLateRegistration: %v", err)
+	}
+	closeLate()
+	if s.callbackProducer != nil || s.lateRegistrationEnabled {
+		t.Errorf("late registration wired with the flag off: producer %v, enabled %v", s.callbackProducer, s.lateRegistrationEnabled)
+	}
+}
+
+// TestHandleWatch_LateInFlight_RegistryFailureIsReported: the registration is
+// stored and served, but the URL could not be added to the callback URL
+// registry, so the block's own BLOCK_PROCESSED may not reach it. The caller is
+// not asked to retry (a second /watch would no longer be late); the hand-over
+// still runs and the late registration is counted as publish_failed.
+func TestHandleWatch_LateInFlight_RegistryFailureIsReported(t *testing.T) {
+	pub := &capturingPublisher{}
+	rs := &fakeRegStore{mark: lateMark, mined: true}
+	expected := &lateExpected{indices: []int{3}}
+	s := &Server{
+		regStore: rs, urlRegistry: &lateURLRegistry{addErr: errors.New("registry down")},
+		lateRegistrationEnabled: true, callbackProducer: pub,
+		lateExpectedStumps: expected, lateCounter: &lateCounter{remaining: 1},
+	}
+	s.InitBase("test")
+	router := chi.NewRouter()
+	router.Post("/watch", s.handleWatch)
+
+	failed := testutil.ToFloat64(metrics.LateRegistrationTotal.WithLabelValues(metrics.OutcomePublishFailed))
+	if w := postWatch(router, lateWatchBody()); w.Code != http.StatusOK || len(rs.added) != 1 {
+		t.Fatalf("code %d, stored %d; want 200 and the registration stored", w.Code, len(rs.added))
+	}
+	if msgs := pub.decoded(t); len(msgs) != 1 || msgs[0].Type != kafka.CallbackStump {
+		t.Fatalf("published %+v, want the STUMP only while the block is in flight", msgs)
+	}
+	if !slices.Equal(expected.indices, []int{3, 7}) {
+		t.Errorf("expected-STUMP set = %v, want [3 7]: the hand-over still runs", expected.indices)
+	}
+	if got := testutil.ToFloat64(metrics.LateRegistrationTotal.WithLabelValues(metrics.OutcomePublishFailed)); got != failed+1 {
+		t.Errorf("publish_failed went from %v to %v, want one more", failed, got)
+	}
 }

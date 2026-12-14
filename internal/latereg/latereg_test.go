@@ -55,13 +55,18 @@ func (f *fakePublisher) PublishBatch(_ context.Context, entries []kafka.BatchEnt
 type fakeExpected struct {
 	byURL  map[string][]int
 	addErr error
-	getErr error
-	log    *callLog
+	// addFails, when > 0, is how many adds fail with addErr before they
+	// succeed; 0 with addErr set fails every add.
+	addFails int
+	adds     int
+	getErr   error
+	log      *callLog
 }
 
 func (f *fakeExpected) AddSubtreeIndex(_ string, idx int, urls []string) error {
 	f.log.add("record index")
-	if f.addErr != nil {
+	f.adds++
+	if f.addErr != nil && (f.addFails == 0 || f.adds <= f.addFails) {
 		return f.addErr
 	}
 	for _, u := range urls {
@@ -89,6 +94,9 @@ type fakeCounter struct {
 	log       *callLog
 	// then, when set, are the counts later reads return, one per read.
 	then []int
+	// failReads, when > 0, is how many reads fail before they succeed.
+	failReads int
+	reads     int
 }
 
 func (*fakeCounter) Init(string, int, *store.BlockProcessedData) error { return nil }
@@ -98,6 +106,10 @@ func (*fakeCounter) Decrement(string) (int, *store.BlockProcessedData, error) {
 
 func (c *fakeCounter) Remaining(string) (int, bool, error) {
 	c.log.add("read counter")
+	c.reads++
+	if c.reads <= c.failReads {
+		return 0, false, errors.New("counter unavailable")
+	}
 	remaining := c.remaining
 	if len(c.then) > 0 {
 		c.remaining, c.then = c.then[0], c.then[1:]
@@ -123,6 +135,7 @@ func types(msgs []*kafka.CallbackTopicMessage) (out []kafka.CallbackType) {
 func assertBlockProcessed(t *testing.T, m *kafka.CallbackTopicMessage, expected []int) {
 	t.Helper()
 	if m.Type != kafka.CallbackBlockProcessed || !slices.Equal(m.ExpectedSubtreeIndices, expected) ||
+		(expected == nil) != (m.ExpectedSubtreeIndices == nil) ||
 		m.BlockHash != "blk" || !m.BypassDedup || m.CallbackURL != testURL || m.CallbackToken != "tok" ||
 		m.TxIDSetHash != kafka.TxIDSetHash([]string{testTxid}) {
 		t.Errorf("BLOCK_PROCESSED message = %+v, want expected set %v", m, expected)
@@ -223,25 +236,44 @@ func TestComplete_BlockDone_BlockProcessedWithFullExpectedSet(t *testing.T) {
 	}
 }
 
-// block.emitExpectedStumpSet off: nothing is recorded or read, and the URL
-// gets the BLOCK_PROCESSED naming the mark's subtree even while the block is
-// in flight — without the set, the block's BLOCK_PROCESSED could not name the
-// subtree, so the late STUMP cannot be handed over to it.
-func TestComplete_NoExpectedStumpStore_AlwaysNamesTheMarkSubtree(t *testing.T) {
-	for _, counter := range []*fakeCounter{{found: true}, {remaining: 2, found: true}} {
-		log := &callLog{}
-		counter.log = log
-		p := &fakePublisher{}
-		if err := complete(Deps{Publisher: p, Counter: counter}); err != nil {
-			t.Fatalf("remaining=%d: Complete: %v", counter.remaining, err)
-		}
-		if len(p.msgs) != 1 {
-			t.Fatalf("remaining=%d: published %v, want one BLOCK_PROCESSED", counter.remaining, types(p.msgs))
-		}
-		assertBlockProcessed(t, p.msgs[0], []int{7})
-		if len(log.calls) != 0 {
-			t.Errorf("remaining=%d: counter read without an expected-STUMP set: %v", counter.remaining, log.calls)
-		}
+// block.emitExpectedStumpSet off, block still in flight: nothing is sent.
+// The block's own BLOCK_PROCESSED reaches the URL (it is in the callback URL
+// registry by now) without an expected set, and the subscriber builds from
+// every STUMP it holds for the block, the late one included. A
+// BLOCK_PROCESSED now could let it finalize the block early.
+func TestComplete_NoExpectedStumpStore_BlockInFlight_SendsNothing(t *testing.T) {
+	log := &callLog{}
+	p := &fakePublisher{log: log}
+	if err := complete(Deps{Publisher: p, Counter: &fakeCounter{remaining: 2, found: true, log: log}}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if len(p.msgs) != 0 {
+		t.Fatalf("published %v, want nothing while the block is in flight", types(p.msgs))
+	}
+	if want := []string{"read counter"}; !slices.Equal(log.calls, want) {
+		t.Errorf("calls = %v, want %v", log.calls, want)
+	}
+}
+
+// block.emitExpectedStumpSet off, block done: the URL gets a BLOCK_PROCESSED
+// with no expected set — the switch means no expectedSubtreeIndices ships —
+// like the block's own.
+func TestComplete_NoExpectedStumpStore_BlockDone_BlockProcessedWithoutASet(t *testing.T) {
+	for name, counter := range map[string]store.SubtreeCounterStore{
+		"drained": &fakeCounter{remaining: 0, found: true},
+		"expired": &fakeCounter{found: false},
+		"none":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &fakePublisher{}
+			if err := complete(Deps{Publisher: p, Counter: counter}); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			if len(p.msgs) != 1 {
+				t.Fatalf("published %v, want one BLOCK_PROCESSED", types(p.msgs))
+			}
+			assertBlockProcessed(t, p.msgs[0], nil)
+		})
 	}
 }
 
@@ -278,8 +310,28 @@ func TestComplete_BlockDone_ReadFailureSendsNothing(t *testing.T) {
 	}
 }
 
-// In flight, a failed add is reported: the block's BLOCK_PROCESSED will not
-// name the subtree.
+// In flight, a failed add is retried: the block's BLOCK_PROCESSED is the only
+// message that will name the subtree.
+func TestComplete_BlockInFlight_AddIsRetried(t *testing.T) {
+	exp := newExpected(3)
+	exp.addErr, exp.addFails = errors.New("add failed"), 2
+	p := &fakePublisher{}
+	if err := complete(Deps{Publisher: p, ExpectedStumps: exp, Counter: &fakeCounter{remaining: 1, found: true}}); err != nil {
+		t.Fatalf("Complete: %v, want the third add to succeed", err)
+	}
+	if exp.adds != 3 {
+		t.Errorf("adds = %d, want 3", exp.adds)
+	}
+	if got, _ := exp.GetSubtreeIndices("blk", testURL); !slices.Equal(got, []int{3, 7}) {
+		t.Errorf("expected-STUMP set = %v, want [3 7]", got)
+	}
+	if len(p.msgs) != 0 {
+		t.Errorf("published %v, want nothing while the block is in flight", types(p.msgs))
+	}
+}
+
+// In flight, an add that keeps failing is reported after attempts tries:
+// the block's BLOCK_PROCESSED will not name the subtree.
 func TestComplete_BlockInFlight_AddFailureIsReported(t *testing.T) {
 	want := errors.New("add failed")
 	exp := newExpected()
@@ -288,8 +340,27 @@ func TestComplete_BlockInFlight_AddFailureIsReported(t *testing.T) {
 	if err := complete(Deps{Publisher: p, ExpectedStumps: exp, Counter: &fakeCounter{remaining: 1, found: true}}); !errors.Is(err, want) {
 		t.Fatalf("Complete error = %v, want %v", err, want)
 	}
+	if exp.adds != attempts {
+		t.Errorf("adds = %d, want %d", exp.adds, attempts)
+	}
 	if len(p.msgs) != 0 {
 		t.Errorf("published %v, want nothing while the block is in flight", types(p.msgs))
+	}
+}
+
+// The retries stop when the request's time is up.
+func TestComplete_BlockInFlight_AddRetryStopsAtTheDeadline(t *testing.T) {
+	want := errors.New("add failed")
+	exp := newExpected()
+	exp.addErr = want
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := Complete(ctx, Deps{Publisher: &fakePublisher{}, ExpectedStumps: exp, Counter: &fakeCounter{remaining: 1, found: true}}, testTxid, testURL, "tok", testMark)
+	if !errors.Is(err, want) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Complete error = %v, want the add failure and the context's", err)
+	}
+	if exp.adds != 1 {
+		t.Errorf("adds = %d, want 1 once the context is done", exp.adds)
 	}
 }
 
@@ -297,5 +368,56 @@ func TestComplete_PublishFailureIsAnError(t *testing.T) {
 	want := errors.New("kafka down")
 	if err := complete(Deps{Publisher: &fakePublisher{err: want}, ExpectedStumps: newExpected(), Counter: &fakeCounter{found: true}}); !errors.Is(err, want) {
 		t.Fatalf("Complete error = %v, want %v", err, want)
+	}
+}
+
+// The block finishes during the wait between two tries: the counter is read
+// again before the next add, so nothing is added to the set of a block that
+// is done, and the URL gets its BLOCK_PROCESSED instead.
+func TestComplete_BlockFinishesDuringTheRetryWait_NoLateAdd(t *testing.T) {
+	want := errors.New("add failed")
+	exp := newExpected(3, 9)
+	exp.addErr = want
+	p := &fakePublisher{}
+	err := complete(Deps{Publisher: p, ExpectedStumps: exp, Counter: &fakeCounter{remaining: 1, then: []int{1, 0}, found: true}})
+	if !errors.Is(err, want) {
+		t.Fatalf("Complete error = %v, want the add failure reported", err)
+	}
+	if exp.adds != 1 {
+		t.Errorf("adds = %d, want 1: no add after the block finished", exp.adds)
+	}
+	if len(p.msgs) != 1 {
+		t.Fatalf("published %v, want one BLOCK_PROCESSED", types(p.msgs))
+	}
+	assertBlockProcessed(t, p.msgs[0], []int{3, 7, 9})
+}
+
+// A failed counter read is tried again: with the set off, a block that is
+// done still gets its BLOCK_PROCESSED after a transient error.
+func TestComplete_CounterReadIsRetried(t *testing.T) {
+	counter := &fakeCounter{found: true, failReads: 2}
+	p := &fakePublisher{}
+	if err := complete(Deps{Publisher: p, Counter: counter}); err != nil {
+		t.Fatalf("Complete: %v, want the third read to succeed", err)
+	}
+	if counter.reads != 3 {
+		t.Errorf("reads = %d, want 3", counter.reads)
+	}
+	if len(p.msgs) != 1 {
+		t.Fatalf("published %v, want one BLOCK_PROCESSED", types(p.msgs))
+	}
+	assertBlockProcessed(t, p.msgs[0], nil)
+}
+
+// A counter that cannot be read leaves the block's state unknown: nothing is
+// sent, since a BLOCK_PROCESSED now could be the early one.
+func TestComplete_CounterUnreadable_SendsNothing(t *testing.T) {
+	counter := &fakeCounter{found: true, failReads: attempts}
+	p := &fakePublisher{}
+	if err := complete(Deps{Publisher: p, Counter: counter}); err == nil {
+		t.Fatal("Complete returned nil, want the read failure")
+	}
+	if counter.reads != attempts || len(p.msgs) != 0 {
+		t.Errorf("reads = %d, published %v; want %d reads and nothing sent", counter.reads, types(p.msgs), attempts)
 	}
 }

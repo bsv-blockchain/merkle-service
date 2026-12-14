@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
 	"github.com/bsv-blockchain/merkle-service/internal/store"
@@ -35,12 +36,22 @@ type Deps struct {
 	Publisher Publisher
 	// ExpectedStumps is the per-(block, URL) expected-STUMP set. Leave it nil
 	// when block.emitExpectedStumpSet is off: nothing is recorded or read,
-	// and Complete always sends a BLOCK_PROCESSED naming the mark's subtree.
+	// and no BLOCK_PROCESSED from Complete carries an expected set.
 	ExpectedStumps store.ExpectedStumpStore
 	// Counter tells whether the mark's block is still being processed. A nil
 	// Counter is read as "the block is done".
 	Counter store.SubtreeCounterStore
 }
+
+// attempts bounds how often Complete tries a store call that failed,
+// retryDelay apart: reading the subtree counter, and adding the mark's
+// subtree to the expected-STUMP set of a block still in flight. Nothing
+// re-drives a /watch, so the tries cover a short outage within the request's
+// time budget.
+const (
+	attempts   = 3
+	retryDelay = 100 * time.Millisecond
+)
 
 // message builds one late-registration callback. Both types carry the
 // TxIDSetHash of {txid}, so their dedup keys differ from those of the regular
@@ -84,20 +95,28 @@ func PublishStump(ctx context.Context, p Publisher, txid, callbackURL, callbackT
 // and PublishStump has queued the proof. What it does depends on the mark's
 // block:
 //
-//   - Still being processed (its subtree counter is above zero): the mark's
-//     subtree is added to the URL's expected-STUMP set, and if the counter is
-//     still above zero after that, nothing is sent — the block's own
-//     BLOCK_PROCESSED is emitted after the last subtree, reads the set later
-//     and names the subtree. A BLOCK_PROCESSED sent now would name a partial
-//     set and let the subscriber finalize the block early.
+//   - Still being processed (its subtree counter is above zero): the block's
+//     own BLOCK_PROCESSED is still to come, and it goes to every URL in the
+//     callback URL registry, where /watch lists this one after storing the
+//     registration. Nothing is sent from here: a
+//     BLOCK_PROCESSED now could let the subscriber finalize the block before
+//     its other STUMPs arrive. With the expected-STUMP set on, the mark's
+//     subtree is first added to the URL's set (up to attempts tries), so
+//     the block's message names it; the counter is read again after the add,
+//     and only a block still in flight then is sure to read the set later.
+//     With the set off the block's message names no subtrees, and the
+//     subscriber builds from every STUMP it holds for the block, the late one
+//     included.
 //   - Otherwise (also when the block finished during the add): a
-//     BLOCK_PROCESSED to this URL only, naming the subtrees recorded for the
-//     URL in that block and the mark's. Nothing is added to the set for a
-//     block that is done: the message names the subtree itself, and an entry
-//     would outlive it for a later /reprocess to inherit. No block enrichment
-//     (merkle root, coinbase BUMP) is attached: the api-server has no block
-//     metadata, and the consumer falls back to a datahub as it does for any
-//     BLOCK_PROCESSED without it.
+//     BLOCK_PROCESSED to this URL only. With the set on it names the subtrees
+//     recorded for the URL in that block and the mark's; with the set off it
+//     names none, like every BLOCK_PROCESSED then. Nothing is added to the
+//     set of a block read as done: the message names the subtree itself, and
+//     an entry would outlive it for a later /reprocess to inherit. (An add
+//     can still race the block's last subtree, as any add can.) No block
+//     enrichment (merkle root, coinbase BUMP) is attached: the api-server has
+//     no block metadata, and the consumer falls back to a datahub as it does
+//     for any BLOCK_PROCESSED without it.
 //
 // An error means the hand-over is incomplete — the subtree could not be
 // recorded, or the BLOCK_PROCESSED was not queued (it is not sent at all when
@@ -109,62 +128,92 @@ func PublishStump(ctx context.Context, p Publisher, txid, callbackURL, callbackT
 // longer than the counter's TTL has lost its counter too and is not told
 // apart (it needs /reprocess either way). The block's BLOCK_PROCESSED goes to
 // the URLs in the callback URL registry and passes the delivery dedup check
-// like any live callback. A URL that is not in the registry when the block
-// finishes, or one that already received a BLOCK_PROCESSED for the block from
+// like any live callback. A URL that is not listed when the block finishes
+// (its listing failed, or the registry disabled it because its callbacks keep
+// failing), or one that already received a BLOCK_PROCESSED for the block from
 // a /reprocess, therefore gets the STUMP without a BLOCK_PROCESSED.
 func Complete(ctx context.Context, d Deps, txid, callbackURL, callbackToken string, mark store.MinedMark) error {
-	expected := []int{mark.SubtreeIndex}
-	// setErr is a failed add to the expected-STUMP set. It is reported, but
-	// it does not stop the hand-over: the mark's subtree is named explicitly
-	// below.
+	inFlight, err := blockInFlight(ctx, d.Counter, mark.BlockHash)
+	if err != nil {
+		return err
+	}
+	// setErr is the last failed add to the expected-STUMP set. It is
+	// reported, but when the block turns out to be done it does not stop the
+	// hand-over: the mark's subtree is named explicitly below.
 	var setErr error
-	// Without the expected-STUMP set the block's BLOCK_PROCESSED cannot name
-	// this subtree, so there is nothing to hand the late STUMP over to: send
-	// the BLOCK_PROCESSED here, as for a block that is done.
-	if d.ExpectedStumps != nil {
-		inFlight, err := blockInFlight(d.Counter, mark.BlockHash)
-		if err != nil {
-			return err
+	for attempt := 1; inFlight; attempt++ {
+		if d.ExpectedStumps == nil {
+			return nil
 		}
-		if inFlight {
-			if addErr := d.ExpectedStumps.AddSubtreeIndex(mark.BlockHash, mark.SubtreeIndex, []string{callbackURL}); addErr != nil {
-				setErr = fmt.Errorf("recording expected-STUMP index for late registration %s: %w", callbackURL, addErr)
+		if attempt > 1 {
+			if waitErr := wait(ctx); waitErr != nil {
+				return errors.Join(setErr, waitErr)
 			}
-			// Read again: only a block still in flight after the add is
-			// sure to read the set later.
-			if inFlight, err = blockInFlight(d.Counter, mark.BlockHash); err != nil {
+			// The block may have finished during the wait, and nothing is
+			// added to the set of a block read as done.
+			if inFlight, err = blockInFlight(ctx, d.Counter, mark.BlockHash); err != nil {
 				return errors.Join(setErr, err)
 			}
-			if inFlight {
-				return setErr
+			if !inFlight {
+				break
 			}
 		}
+		setErr = nil
+		if addErr := d.ExpectedStumps.AddSubtreeIndex(mark.BlockHash, mark.SubtreeIndex, []string{callbackURL}); addErr != nil {
+			setErr = fmt.Errorf("recording expected-STUMP index for late registration %s: %w", callbackURL, addErr)
+		}
+		if inFlight, err = blockInFlight(ctx, d.Counter, mark.BlockHash); err != nil {
+			return errors.Join(setErr, err)
+		}
+		if inFlight && (setErr == nil || attempt == attempts) {
+			return setErr
+		}
+	}
+	m := message(kafka.CallbackBlockProcessed, txid, callbackURL, callbackToken, mark)
+	if d.ExpectedStumps != nil {
 		recorded, err := d.ExpectedStumps.GetSubtreeIndices(mark.BlockHash, callbackURL)
 		if err != nil {
 			// The URL's other subtrees are unknown: naming the mark's alone
 			// could let the subscriber finalize the block without them.
 			return errors.Join(setErr, fmt.Errorf("reading expected-STUMP indices for late registration %s: %w", callbackURL, err))
 		}
-		expected = append(expected, recorded...)
+		expected := append([]int{mark.SubtreeIndex}, recorded...)
 		slices.Sort(expected)
-		expected = slices.Compact(expected)
+		m.ExpectedSubtreeIndices = slices.Compact(expected)
 	}
-	m := message(kafka.CallbackBlockProcessed, txid, callbackURL, callbackToken, mark)
-	m.ExpectedSubtreeIndices = expected
 	return errors.Join(setErr, publish(ctx, d.Publisher, m))
 }
 
 // blockInFlight reports whether the block's subtree counter is above zero. A
-// nil counter, or one with no record for the block, reads as "done". On a
-// read error the answer is unknown, and the caller sends nothing: a
-// BLOCK_PROCESSED now could be the early, partial one.
-func blockInFlight(counter store.SubtreeCounterStore, blockHash string) (bool, error) {
+// nil counter, or one with no record for the block, reads as "done". A failed
+// read is tried up to attempts times; after that the answer is unknown, and
+// the caller sends nothing: a BLOCK_PROCESSED now could be the early, partial
+// one.
+func blockInFlight(ctx context.Context, counter store.SubtreeCounterStore, blockHash string) (bool, error) {
 	if counter == nil {
 		return false, nil
 	}
-	remaining, found, err := counter.Remaining(blockHash)
-	if err != nil {
-		return false, fmt.Errorf("reading subtree counter for late registration in block %s: %w", blockHash, err)
+	for attempt := 1; ; attempt++ {
+		remaining, found, err := counter.Remaining(blockHash)
+		if err == nil {
+			return found && remaining > 0, nil
+		}
+		err = fmt.Errorf("reading subtree counter for late registration in block %s: %w", blockHash, err)
+		if attempt == attempts {
+			return false, err
+		}
+		if waitErr := wait(ctx); waitErr != nil {
+			return false, errors.Join(err, waitErr)
+		}
 	}
-	return found && remaining > 0, nil
+}
+
+// wait sleeps retryDelay, or until ctx is done.
+func wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(retryDelay):
+		return nil
+	}
 }

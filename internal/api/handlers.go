@@ -89,6 +89,10 @@ type HealthResponse struct {
 }
 
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
+	// The late-registration steps below share one deadline counted from
+	// here, so they cannot by themselves hold the response past the server's
+	// WriteTimeout (see defaultLateServeTimeout).
+	lateDeadline := time.Now().Add(s.lateServeBudget())
 	var req WatchRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -171,7 +175,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	if s.lateRegistrationEnabled && s.callbackProducer != nil {
 		serveLate = func(mark store.MinedMark) error {
 			lateMark = mark
-			pubErr = s.waitLate(r.Context(), func(ctx context.Context) error {
+			pubErr = s.waitLate(r.Context(), lateDeadline, func(ctx context.Context) error {
 				return latereg.PublishStump(ctx, s.callbackProducer, req.TxID, req.CallbackURL, req.CallbackToken, mark)
 			})
 			// Whether or not this publish worked, an earlier mark for the
@@ -219,9 +223,10 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	// Register callback URL in the broadcast registry. The token is stored
 	// alongside so BLOCK_PROCESSED fan-out (which iterates urlRegistry rather
 	// than the per-txid map) can attach the same Authorization header.
+	var regErr error
 	if s.urlRegistry != nil {
 		regStart := time.Now()
-		regErr := s.urlRegistry.Add(req.CallbackURL, req.CallbackToken)
+		regErr = s.urlRegistry.Add(req.CallbackURL, req.CallbackToken)
 		metrics.ObserveDB(s.backendLabel(), metrics.StoreCallbackURLRegistry, metrics.OpAdd, regStart, regErr)
 		if regErr != nil {
 			s.Logger.Warn("failed to add callback URL to registry", logfields.CallbackURL(req.CallbackURL), "error", regErr)
@@ -232,14 +237,13 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		outcome := metrics.OutcomeDisabled
 		if serveLate != nil {
 			outcome = metrics.OutcomeDelivered
-			// The registration is stored and the URL is listed for
-			// BLOCK_PROCESSED fan-out, so the subtree may now be named for
-			// this URL. A failure here is not the caller's to retry (a
+			// The registration is stored, so the subtree may now be named
+			// for this URL. A failure here is not the caller's to retry (a
 			// second /watch from this URL would no longer be late): a
 			// subscriber that received the STUMP builds on the next
 			// BLOCK_PROCESSED it receives for the block. For the same
 			// reason the step does not stop when the caller goes away.
-			completeErr := s.waitLate(context.WithoutCancel(r.Context()), func(ctx context.Context) error {
+			completeErr := s.waitLate(context.WithoutCancel(r.Context()), lateDeadline, func(ctx context.Context) error {
 				deps := latereg.Deps{
 					Publisher:      s.callbackProducer,
 					ExpectedStumps: s.lateExpectedStumps,
@@ -255,6 +259,12 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 			})
 			if pubErr != nil {
 				completeErr = errors.Join(completeErr, fmt.Errorf("block %s subtree %d: repeat STUMP publish: %w", lateMark.BlockHash, lateMark.SubtreeIndex, pubErr))
+			}
+			// A block still being processed is handed over to its own
+			// BLOCK_PROCESSED, which goes to the URLs in the registry; a URL
+			// that could not be listed may not receive it.
+			if regErr != nil {
+				completeErr = errors.Join(completeErr, fmt.Errorf("callback URL not listed for BLOCK_PROCESSED: %w", regErr))
 			}
 			if completeErr != nil {
 				outcome = metrics.OutcomePublishFailed
@@ -277,17 +287,23 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// waitLate runs one late-registration step and waits for it for at most
-// lateServeTimeout. The step runs in its own goroutine because an idempotent
-// Kafka producer cannot abandon a request it has already sent: canceling the
-// context alone does not end a publish that is waiting on the broker. A step
-// that outlives the wait may still complete; the caller treats it as failed.
-func (s *Server) waitLate(parent context.Context, step func(context.Context) error) error {
-	timeout := s.lateServeTimeout
-	if timeout <= 0 {
-		timeout = defaultLateServeTimeout
+// lateServeBudget is the time a /watch has for all of its late-registration
+// steps together; see defaultLateServeTimeout.
+func (s *Server) lateServeBudget() time.Duration {
+	if s.lateServeTimeout > 0 {
+		return s.lateServeTimeout
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	return defaultLateServeTimeout
+}
+
+// waitLate runs one late-registration step and waits for it until deadline,
+// which the request's steps share. The step runs in its own goroutine because
+// an idempotent Kafka producer cannot abandon a request it has already sent:
+// canceling the context alone does not end a publish that is waiting on the
+// broker. A step that outlives the wait may still complete; the caller treats
+// it as failed.
+func (s *Server) waitLate(parent context.Context, deadline time.Time, step func(context.Context) error) error {
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- step(ctx) }()
