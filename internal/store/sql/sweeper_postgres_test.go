@@ -25,11 +25,9 @@ func TestSweeper_ReArmDuringPostgresSweepSurvives(t *testing.T) {
 	db := openTestPostgres(t)
 
 	assertReArmSurvivesSweep(t, db, postgresDialect(), func(addDone <-chan error) {
-		select {
-		case err := <-addDone:
-			t.Errorf("re-registration finished while the sweep held the expired row (err=%v)", err)
-		case <-time.After(500 * time.Millisecond):
-		}
+		// The re-registration must be blocked on the row the batch holds,
+		// not merely slow to start.
+		waitForLockWaiter(t, db, addDone)
 	})
 }
 
@@ -62,7 +60,10 @@ func TestSweeper_PostgresWaitsForReArmAndKeepsRow(t *testing.T) {
 		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 	done := make(chan struct{})
 	go func() { sw.sweepOnce(ctx); close(done) }()
-	time.Sleep(500 * time.Millisecond) // let the sweep reach the row lock
+	// Commit only once the sweep is blocked on the row lock: committing
+	// earlier lets its key subquery see the re-armed row and skip it, and the
+	// expiry re-check on the DELETE would go untested.
+	waitForLockWaiter(t, db, nil)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +79,35 @@ func TestSweeper_PostgresWaitsForReArmAndKeepsRow(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].URL != "http://cb" {
 		t.Fatalf("a row re-armed while the sweep waited must not be swept, got %v", got)
+	}
+}
+
+// waitForLockWaiter blocks until some backend on the test database waits on a
+// heavyweight lock (a row lock held by another transaction), failing the test
+// after 10s. finished, when set, fails the test if it delivers first: the
+// operation expected to block completed instead.
+func waitForLockWaiter(t *testing.T, db *sql.DB, finished <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case err := <-finished:
+			t.Fatalf("finished before blocking on the row lock (err=%v)", err)
+		default:
+		}
+		var waiting int
+		if err := db.QueryRowContext(context.Background(),
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+		).Scan(&waiting); err != nil {
+			t.Fatalf("read pg_stat_activity: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no backend ever blocked on the row lock")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
