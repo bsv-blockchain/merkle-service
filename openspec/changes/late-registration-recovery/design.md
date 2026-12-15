@@ -237,12 +237,12 @@ does not turn their records permanent. A new URL on a marked record that is
 not served (serving off on that api-server) re-arms like any other update,
 since only its stored registration lets a later `/reprocess` find it, and
 drops the mark, which would otherwise outlive its post-mine TTL. Record
-creation keeps the namespace default. The SQL backend never touches
-`expires_at` in `Add` (re-arming there is bsv-blockchain/merkle-service#281);
-it probes the URL when the row is mined so the late/not-late rule and the
-re-watch's mark drop hold the same way. A new URL that is not served leaves
-the row's mark and expiry as they are: without a re-arm the mark still ends
-with the row.
+creation keeps the namespace default. The SQL backend re-arms only a
+re-watch, by clearing `expires_at` (bsv-blockchain/merkle-service#281); it
+probes the URL when the row is mined so the late/not-late rule and the
+re-watch's mark drop hold the same way. A new URL, served or not, leaves the
+row's expiry as it is, and one that is not served also leaves the mark:
+without a re-arm the mark still ends with the row.
 
 ### 7. One flag, default off
 
