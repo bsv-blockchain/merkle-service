@@ -54,7 +54,9 @@ const addServeMaxAttempts = 5
 // re-mine can land well after the post-mine TTL (mainnet 973522, 2026-10-31),
 // and the Aerospike store re-arms the same way. Every other write leaves the
 // TTL alone: a late registration served from the mark keeps it, as on
-// Aerospike, and so does a new URL on a mined row.
+// Aerospike. So does a new URL on a mined row; that one differs from
+// Aerospike, which re-arms such a record (and drops its mark) when the URL is
+// written without a serve.
 //
 // serveLate (a Kafka publish) never runs inside a transaction: holding the
 // parent-row lock — on SQLite the global write lock — across a slow publish
@@ -71,15 +73,17 @@ const addServeMaxAttempts = 5
 // URL ends up not registered in that case, when the write itself fails, and
 // when the mark keeps changing for addServeMaxAttempts passes.
 //
-// Concurrency: on Postgres, when the cap is on or serveLate is set,
-// readMinedMark takes a SELECT ... FOR UPDATE on the parent `registrations`
-// row, held to commit, so two concurrent Add calls for the same txid can't
+// Concurrency: on Postgres the parent-row upsert at the start of each
+// transaction locks an existing `registrations` row to commit (a row the
+// transaction creates is invisible to everyone else until then), so two
+// concurrent Add calls for the same txid can't
 // both observe count == max-1 and both succeed, and a subtree worker's
 // mined-mark write cannot slip between the mark read and the URL insert of
 // one transaction (it either waits for this commit, so its post-mark re-read
-// sees the URL, or committed first, so the mark read sees it). On SQLite the database serializes writers globally (BEGIN IMMEDIATE in
-// the driver), so the count-then-insert pair is already atomic without an
-// explicit lock.
+// sees the URL, or committed first, so the mark read sees it), and the
+// sweeper cannot delete the row under the URL insert. On SQLite the database
+// serializes writers globally, so the count-then-insert pair is already
+// atomic without an explicit lock.
 func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(storepkg.MinedMark) error) (bool, error) {
 	var served *storepkg.MinedMark
 	for attempt := 0; attempt < addServeMaxAttempts; attempt++ {
@@ -149,15 +153,7 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 		return false, nil, false, fmt.Errorf("insert registration: %w", err)
 	}
 
-	// The explicit parent-row lock (Postgres) is only needed for the cap's
-	// count + insert and, when this call can serve, against the subtree
-	// worker's mark write (see the concurrency note on AddServingLate). An
-	// existing row is already locked by the upsert above; the FOR UPDATE
-	// below matters for a row this transaction just created. Without it, an
-	// insert that straddles a worker's mark write and post-mark re-read is
-	// not folded by the worker either; with serving off it then needs
-	// /reprocess, as before.
-	mark, mined, markErr := s.readMinedMark(ctx, tx, txid, canServe || s.maxCallbacksPerTxID > 0)
+	mark, mined, markErr := s.readMinedMark(ctx, tx, txid)
 	if markErr != nil {
 		return false, nil, false, markErr
 	}
@@ -166,8 +162,8 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 	// that is already registered is not a late registration,
 	// e.g. a subscriber watching its tx again after a reorg.
 	if s.maxCallbacksPerTxID > 0 || mined {
-		// With the cap on (or when this call can serve) the parent row is
-		// already locked on Postgres (readMinedMark above), so the count +
+		// The parent row is already locked on Postgres (the upsert above),
+		// so the count +
 		// insert below race safely against concurrent registrations for the
 		// same txid.
 
@@ -254,18 +250,13 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 }
 
 // readMinedMark reads the mined mark columns of a registrations row inside
-// the caller's transaction. mined is false when the row has no mark. With
-// lock set, Postgres locks the row for the rest of the transaction (see the
-// concurrency note on AddServingLate); SQLite serializes writers globally, so
-// no lock is needed there.
-func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string, lock bool) (storepkg.MinedMark, bool, error) {
-	forUpdate := ""
-	if lock && isPostgres(s.d) {
-		forUpdate = " FOR UPDATE"
-	}
+// the caller's transaction. mined is false when the row has no mark. It takes
+// no lock of its own: the upsert that opens the transaction already holds an
+// existing row (see the concurrency note on AddServingLate).
+func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (storepkg.MinedMark, bool, error) {
 	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s%s",
-		s.d.placeholder(1), forUpdate,
+		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s",
+		s.d.placeholder(1),
 	)
 	var (
 		blockHash sql.NullString

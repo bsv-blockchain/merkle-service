@@ -36,7 +36,7 @@ generate-mega-fixtures:
 # reaper disabled — set TESTCONTAINERS_RYUK_DISABLED=true if the run fails at
 # reaper startup.
 test-e2e-postgres:
-	go test -tags=e2e_postgres -count=1 -timeout=10m ./internal/e2e/...
+	go test -tags=e2e_postgres -count=1 -timeout=10m ./internal/e2e/... ./internal/store/sql/...
 
 # Fails if any cmd/ binary imports a backend implementation package directly,
 # which would defeat the interface abstraction.

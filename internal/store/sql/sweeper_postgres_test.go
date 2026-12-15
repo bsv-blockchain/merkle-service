@@ -17,31 +17,27 @@ import (
 )
 
 // TestSweeper_ReArmDuringPostgresSweepSurvives is the PostgreSQL interleaving
-// from the #281 review: the sweeper selects an expired registration, a /watch
-// re-arms it (expires_at = NULL) and returns success, and the sweeper then
-// deletes the parent and callback rows by the key it saved — the caller is
-// told it is watching a tx that is no longer registered. The sweep's row
-// lock must make the re-arm wait for the batch and then recreate the rows.
+// from the #281 review: a /watch re-arms (expires_at = NULL) a registration
+// that a sweep batch is deleting. The re-arm must wait for the batch on the
+// row it holds and then recreate the parent and callback rows — not commit a
+// callback row under a parent the batch deletes.
 func TestSweeper_ReArmDuringPostgresSweepSurvives(t *testing.T) {
 	db := openTestPostgres(t)
 
 	assertReArmSurvivesSweep(t, db, postgresDialect(), func(addDone <-chan error) {
-		// Give the re-arm time to reach the row lock. Under the lock it must
-		// still be waiting; an Add that has already returned committed into
-		// a row this batch is about to delete.
 		select {
 		case err := <-addDone:
-			t.Errorf("re-registration finished while the sweep held the expired row (err=%v); "+
-				"the sweep would delete the re-armed registration", err)
+			t.Errorf("re-registration finished while the sweep held the expired row (err=%v)", err)
 		case <-time.After(500 * time.Millisecond):
 		}
 	})
 }
 
-// TestSweeper_PostgresSkipsRowLockedByReArm: a re-arm whose transaction holds
-// the row when the sweep looks must not be waited on or deleted — SKIP LOCKED
-// leaves it to the writer.
-func TestSweeper_PostgresSkipsRowLockedByReArm(t *testing.T) {
+// TestSweeper_PostgresWaitsForReArmAndKeepsRow: a re-arm that holds the row
+// when the sweep reaches it commits first; the sweep, waiting on the row
+// lock, must re-check expiry on the committed row and leave it — the key
+// subquery's snapshot still lists it as expired.
+func TestSweeper_PostgresWaitsForReArmAndKeepsRow(t *testing.T) {
 	db := openTestPostgres(t)
 	d := postgresDialect()
 	r := newRegistrationStore(db, d, 0)
@@ -66,13 +62,14 @@ func TestSweeper_PostgresSkipsRowLockedByReArm(t *testing.T) {
 		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
 	done := make(chan struct{})
 	go func() { sw.sweepOnce(ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the sweep queued behind a writer's row lock instead of skipping the row")
-	}
+	time.Sleep(500 * time.Millisecond) // let the sweep reach the row lock
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep never finished")
 	}
 
 	got, err := r.Get("tx-locked")
@@ -80,7 +77,7 @@ func TestSweeper_PostgresSkipsRowLockedByReArm(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].URL != "http://cb" {
-		t.Fatalf("a row locked by a re-arm must not be swept, got %v", got)
+		t.Fatalf("a row re-armed while the sweep waited must not be swept, got %v", got)
 	}
 }
 
