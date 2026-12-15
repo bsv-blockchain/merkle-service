@@ -70,6 +70,12 @@ type sweeper struct {
 	logger       *slog.Logger
 	done         chan struct{}
 	once         sync.Once
+
+	// afterSelect, when set, runs inside a child-cascading batch after its
+	// expired parent keys are selected and before anything is deleted.
+	// Tests only — it is how a concurrent re-registration is interleaved
+	// into the window the row locks below close.
+	afterSelect func(table string)
 }
 
 func newSweeper(db *sql.DB, d *dialect, interval, urlRetention time.Duration, logger *slog.Logger) *sweeper {
@@ -227,10 +233,26 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	//    concurrent writers may block (sqlite) or wait for row locks
 	//    (postgres) but we never delete a child whose parent we won't also
 	//    delete in this same batch.
+	//
+	//    On Postgres the selected rows are locked (FOR UPDATE) until the
+	//    batch commits. Without the lock a writer could change a selected
+	//    row between this SELECT and the DELETEs below, and the deletes —
+	//    keyed only by the saved keys — would still remove it: a /watch
+	//    that re-arms an expired registration (expires_at = NULL) would
+	//    return success and then lose its parent and callback rows to this
+	//    batch. With the lock a writer either got there first (its row is
+	//    locked or no longer expired, so SKIP LOCKED / the predicate leaves
+	//    it out) or waits for this commit and then recreates the row it
+	//    upserts. SKIP LOCKED keeps the sweeper from queuing behind writers;
+	//    a skipped row is picked up on a later tick if it is still expired.
+	//    SQLite has no row locks and needs none: its locking is per
+	//    database, so a writer that commits after this snapshot makes the
+	//    batch's first DELETE fail (SQLITE_BUSY / BUSY_SNAPSHOT) and the
+	//    batch rolls back; the rows are retried on a later tick.
 	var selectQ string
 	if isPostgres(s.d) {
 		selectQ = fmt.Sprintf(
-			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < now() LIMIT %d",
+			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < now() LIMIT %d FOR UPDATE SKIP LOCKED",
 			t.parentKey, t.parent, batch,
 		)
 	} else {
@@ -257,6 +279,9 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	}
 	if len(keys) == 0 {
 		return 0, nil
+	}
+	if s.afterSelect != nil {
+		s.afterSelect(t.parent)
 	}
 
 	placeholders := make([]string, len(keys))
