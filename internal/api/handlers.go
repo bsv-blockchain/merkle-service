@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/ssrfguard"
@@ -86,6 +89,10 @@ type HealthResponse struct {
 }
 
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
+	// The late-registration steps below share one deadline counted from
+	// here, so they cannot by themselves hold the response past the server's
+	// WriteTimeout (see defaultLateServeTimeout).
+	lateDeadline := time.Now().Add(s.lateServeBudget())
 	var req WatchRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -141,10 +148,62 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Store registration
+	// Store registration. Late registration recovery: if the block path has
+	// already stamped this txid's mined mark and this call adds the URL, the
+	// block path never built a STUMP for this URL and never will, leaving the
+	// subscriber to /reprocess the whole block. Serve it from the mark
+	// instead, in two steps around the store write (see package latereg).
+	// Before it, the store calls serveLate, which sends the txid's own path
+	// as an inline STUMP; if that fails the store writes nothing, /watch
+	// answers 503, and the client's retry (arcade retries non-permanent
+	// failures) is late again and served. After it, latereg.Complete further
+	// down does what names the subtree: the expected-STUMP entry and the
+	// BLOCK_PROCESSED.
+	// lateMarks are the marks whose STUMP this request queued and that still
+	// need their hand-over. The store calls serveLate again when the mark
+	// changes under it. A mark in another block (the tx was mined there
+	// meanwhile) is added: each block needs its own hand-over. A mark in the
+	// same block (it was processed again with a different subtree layout)
+	// replaces the earlier one: naming the old layout's index would promise a
+	// STUMP that a /reprocess under the current layout cannot regenerate.
+	var (
+		serveLate func(store.MinedMark) error
+		pubErr    error
+		lateMark  store.MinedMark
+		lateMarks []store.MinedMark
+	)
+	if s.lateRegistrationEnabled && s.callbackProducer != nil {
+		serveLate = func(mark store.MinedMark) error {
+			lateMark = mark
+			pubErr = s.waitLate(r.Context(), lateDeadline, func(ctx context.Context) error {
+				return latereg.PublishStump(ctx, s.callbackProducer, req.TxID, req.CallbackURL, req.CallbackToken, mark)
+			})
+			// Whether or not this publish worked, an earlier mark for the
+			// same block is superseded and must not be handed over.
+			lateMarks = slices.DeleteFunc(lateMarks, func(m store.MinedMark) bool { return m.BlockHash == mark.BlockHash })
+			if pubErr == nil {
+				lateMarks = append(lateMarks, mark)
+			}
+			return pubErr
+		}
+	}
 	addStart := time.Now()
-	err := s.regStore.Add(req.TxID, req.CallbackURL, req.CallbackToken)
+	late, err := s.regStore.AddServingLate(req.TxID, req.CallbackURL, req.CallbackToken, serveLate)
 	metrics.ObserveDB(s.backendLabel(), metrics.StoreRegistration, metrics.OpAdd, addStart, err)
+	// The store returns serveLate's error when it stored nothing because of
+	// it. It does not when the URL was already stored (by a concurrent
+	// identical /watch) and only a repeat publish failed: then the
+	// registration stands and the request goes on.
+	if err != nil && pubErr != nil && errors.Is(err, pubErr) {
+		metrics.IncLateRegistration(metrics.OutcomePublishFailed)
+		s.Logger.Warn("late registration: could not serve from the mined mark; nothing stored, asking the caller to retry",
+			logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+			logfields.BlockHash(lateMark.BlockHash), "error", pubErr)
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{
+			Error: "late registration callbacks could not be queued; retry",
+		})
+		return
+	}
 	if err != nil {
 		// F-050: surface the per-txid callback cap as a 429 so the caller can
 		// distinguish a quota error from a transient backend failure and back
@@ -161,28 +220,99 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "internal server error"})
 		return
 	}
-
 	// Register callback URL in the broadcast registry. The token is stored
 	// alongside so BLOCK_PROCESSED fan-out (which iterates urlRegistry rather
 	// than the per-txid map) can attach the same Authorization header.
+	var regErr error
 	if s.urlRegistry != nil {
 		regStart := time.Now()
-		regErr := s.urlRegistry.Add(req.CallbackURL, req.CallbackToken)
+		regErr = s.urlRegistry.Add(req.CallbackURL, req.CallbackToken)
 		metrics.ObserveDB(s.backendLabel(), metrics.StoreCallbackURLRegistry, metrics.OpAdd, regStart, regErr)
 		if regErr != nil {
 			s.Logger.Warn("failed to add callback URL to registry", logfields.CallbackURL(req.CallbackURL), "error", regErr)
 		}
 	}
 
+	if late {
+		outcome := metrics.OutcomeDisabled
+		if serveLate != nil {
+			outcome = metrics.OutcomeDelivered
+			// The registration is stored, so the subtree may now be named
+			// for this URL. A failure here is not the caller's to retry (a
+			// second /watch from this URL would no longer be late): a
+			// subscriber that received the STUMP builds on the next
+			// BLOCK_PROCESSED it receives for the block. For the same
+			// reason the step does not stop when the caller goes away.
+			completeErr := s.waitLate(context.WithoutCancel(r.Context()), lateDeadline, func(ctx context.Context) error {
+				deps := latereg.Deps{
+					Publisher:      s.callbackProducer,
+					ExpectedStumps: s.lateExpectedStumps,
+					Counter:        s.lateCounter,
+				}
+				var errs error
+				for _, mark := range lateMarks {
+					if err := latereg.Complete(ctx, deps, req.TxID, req.CallbackURL, req.CallbackToken, mark); err != nil {
+						errs = errors.Join(errs, fmt.Errorf("block %s subtree %d: %w", mark.BlockHash, mark.SubtreeIndex, err))
+					}
+				}
+				return errs
+			})
+			if pubErr != nil {
+				completeErr = errors.Join(completeErr, fmt.Errorf("block %s subtree %d: repeat STUMP publish: %w", lateMark.BlockHash, lateMark.SubtreeIndex, pubErr))
+			}
+			// A block still being processed is handed over to its own
+			// BLOCK_PROCESSED, which goes to the URLs in the registry; a URL
+			// that could not be listed may not receive it.
+			if regErr != nil {
+				completeErr = errors.Join(completeErr, fmt.Errorf("callback URL not listed for BLOCK_PROCESSED: %w", regErr))
+			}
+			if completeErr != nil {
+				outcome = metrics.OutcomePublishFailed
+				s.Logger.Warn("late registration: stored and STUMP queued, but the hand-over to BLOCK_PROCESSED is incomplete",
+					logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL), "error", completeErr)
+			}
+		}
+		metrics.IncLateRegistration(outcome)
+	}
+
 	// Success log so a txid's /watch registration is searchable — before this
 	// the only way to confirm a registration went through was to find it
 	// missing from a later SEEN/callback-related log line.
-	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL))
+	s.Logger.Info("registration accepted", logfields.TxID(req.TxID), logfields.CallbackURL(req.CallbackURL),
+		"late", late)
 
 	writeJSON(w, http.StatusOK, WatchResponse{
 		Status:  "ok",
 		Message: "registration successful",
 	})
+}
+
+// lateServeBudget is the time a /watch has for all of its late-registration
+// steps together; see defaultLateServeTimeout.
+func (s *Server) lateServeBudget() time.Duration {
+	if s.lateServeTimeout > 0 {
+		return s.lateServeTimeout
+	}
+	return defaultLateServeTimeout
+}
+
+// waitLate runs one late-registration step and waits for it until deadline,
+// which the request's steps share. The step runs in its own goroutine because
+// an idempotent Kafka producer cannot abandon a request it has already sent:
+// canceling the context alone does not end a publish that is waiting on the
+// broker. A step that outlives the wait may still complete; the caller treats
+// it as failed.
+func (s *Server) waitLate(parent context.Context, deadline time.Time, step func(context.Context) error) error {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- step(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

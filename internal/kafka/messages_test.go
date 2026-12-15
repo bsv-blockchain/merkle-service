@@ -469,3 +469,19 @@ func TestCallbackTopicMessage_PartitionKey(t *testing.T) {
 		t.Errorf("STUMP fallback path: BlockHash+SubtreeIndex 0 and 1 produced the same key %q", stump1.PartitionKey())
 	}
 }
+
+// TestTxIDSetHash_OrderIndependent: the registrant-set hash is a property of
+// the set, not of the order the txids were collected in.
+func TestTxIDSetHash_OrderIndependent(t *testing.T) {
+	a := TxIDSetHash([]string{"tx1", "tx2", "tx3"})
+	b := TxIDSetHash([]string{"tx3", "tx1", "tx2"})
+	if a != b {
+		t.Errorf("hash depends on order: %q vs %q", a, b)
+	}
+	if len(a) != 16 {
+		t.Errorf("hash length = %d, want 16 hex chars", len(a))
+	}
+	if TxIDSetHash([]string{"tx1"}) == a {
+		t.Error("different sets hash equal")
+	}
+}

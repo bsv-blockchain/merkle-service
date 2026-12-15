@@ -88,6 +88,14 @@ func main() {
 		DedupStore:          registry.CallbackDedup,
 	})
 
+	// Late registration recovery: /watch for an already-mined txid is served
+	// with a STUMP and a BLOCK_PROCESSED on the callback topic.
+	closeLateRegistration, err := server.SetUpLateRegistration(cfg, registry, logger)
+	if err != nil {
+		log.Fatal("failed to set up late registration recovery: ", err)
+	}
+	defer closeLateRegistration()
+
 	if err := server.Init(nil); err != nil {
 		log.Fatal("failed to init api server: ", err)
 	}

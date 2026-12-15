@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"io"
 	"time"
 )
@@ -15,15 +16,56 @@ type CallbackEntry struct {
 	Token string
 }
 
+// MinedMark is what the block path leaves on a registration record once its
+// txid has been seen in a block: the block, the subtree, and a STUMP for that
+// one txid. A registration that arrives after the block was processed can
+// then be served from the record instead of reprocessing the block (late
+// registration recovery). It lives as long as the post-mine TTL.
+type MinedMark struct {
+	// BlockHash is the display-order hex hash of the block.
+	BlockHash string
+	// BlockHeight is the block's height.
+	BlockHeight uint64
+	// SubtreeIndex is the zero-based index of the subtree within the block.
+	SubtreeIndex int
+	// Path is a BRC-0074 STUMP containing exactly this txid as a txid leaf.
+	Path []byte
+}
+
+// Same reports whether two marks carry the same proof.
+func (m MinedMark) Same(o MinedMark) bool {
+	return m.BlockHash == o.BlockHash && m.SubtreeIndex == o.SubtreeIndex && bytes.Equal(m.Path, o.Path)
+}
+
 // RegistrationStore maps a txid to the set of callback (URL, token) entries
 // registered for it. Add is set-insert keyed on URL: re-registering the same
 // (txid, url) pair refreshes the token and is otherwise a no-op.
 type RegistrationStore interface {
 	Add(txid, callbackURL, callbackToken string) error
+	// AddServingLate is Add that also serves a late registration: when the
+	// record carries a mined mark and this call adds the URL (it was not yet
+	// registered), it calls serveLate(mark) before writing the URL and writes
+	// it only if serveLate returns nil — so a failed serve stores nothing and
+	// the client's retry is late again. serveLate's error is returned as is.
+	// serveLate can be called more than once: if the mark changes before the
+	// URL is written (the tx was mined in another block, or the same block
+	// was processed with a different subtree layout), the new mark is served
+	// too. One such repeat call is not fatal: when a concurrent identical
+	// call has already stored the URL, a failed repeat serve is ignored and
+	// the call succeeds, since the registration exists. A nil serveLate
+	// writes as usual. late reports a late registration.
+	// A URL already on the record is not late: it is not served and it drops
+	// the mark, which may name an orphaned block (a subscriber re-watching
+	// after a reorg); the next mine stamps a fresh one.
+	AddServingLate(txid, callbackURL, callbackToken string, serveLate func(MinedMark) error) (late bool, err error)
 	Get(txid string) ([]CallbackEntry, error)
 	BatchGet(txids []string) (map[string][]CallbackEntry, error)
 	UpdateTTL(txid string, ttl time.Duration) error
 	BatchUpdateTTL(txids []string, ttl time.Duration) error
+	// BatchMarkMined sets the post-mine TTL and stamps each txid's mined mark
+	// in the same batched write BatchUpdateTTL would have spent on the TTL
+	// alone. Best-effort like BatchUpdateTTL.
+	BatchMarkMined(marks map[string]MinedMark, ttl time.Duration) error
 }
 
 // StumpStore provides content-addressed STUMP payload storage with
@@ -147,6 +189,11 @@ type BlockProcessedData struct {
 type SubtreeCounterStore interface {
 	Init(blockHash string, count int, data *BlockProcessedData) error
 	Decrement(blockHash string) (remaining int, data *BlockProcessedData, err error)
+	// Remaining reads the block's count without changing it. found is false
+	// when there is no counter record (never initialized, or expired). Late
+	// registration recovery uses it to tell a block whose BLOCK_PROCESSED is
+	// still to come (remaining > 0) from one that is done.
+	Remaining(blockHash string) (remaining int, found bool, err error)
 }
 
 // ExpectedStumpStore records, per (block, callbackURL), the set of subtree

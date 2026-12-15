@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/merkle-service/internal/config"
 	"github.com/bsv-blockchain/merkle-service/internal/datahub"
 	"github.com/bsv-blockchain/merkle-service/internal/kafka"
+	"github.com/bsv-blockchain/merkle-service/internal/latereg"
 	"github.com/bsv-blockchain/merkle-service/internal/logfields"
 	"github.com/bsv-blockchain/merkle-service/internal/metrics"
 	"github.com/bsv-blockchain/merkle-service/internal/service"
@@ -66,6 +67,88 @@ type Server struct {
 	// reprocessSem caps concurrent in-flight POST /reprocess requests. nil when
 	// api.maxInflightReprocess <= 0 (cap disabled). Built in Init.
 	reprocessSem chan struct{}
+	// callbackProducer publishes to the callback topic for late registration
+	// recovery (a /watch whose txid is already mined is served from the
+	// record's mined mark; see package latereg). nil disables the serving half;
+	// the block path's stamping is governed by
+	// BlockConfig.LateRegistrationRecovery.
+	callbackProducer latereg.Publisher
+	// lateExpectedStumps and lateCounter let latereg.Complete tell a block
+	// that is still being processed from one that is done; see latereg.Deps.
+	lateExpectedStumps store.ExpectedStumpStore
+	lateCounter        store.SubtreeCounterStore
+	// lateRegistrationEnabled mirrors BlockConfig.LateRegistrationRecovery for
+	// the api-server, which only holds APIConfig.
+	lateRegistrationEnabled bool
+	// lateServeTimeout is the time a /watch has for all of its
+	// late-registration steps together (see waitLate). Zero means
+	// defaultLateServeTimeout.
+	lateServeTimeout time.Duration
+}
+
+// defaultLateServeTimeout is one budget, counted from the start of the
+// request, for every late-registration step of a /watch: the STUMP before
+// the registration is stored (again if the mark changes meanwhile) and the
+// hand-over after it. A broker that does not
+// answer therefore cannot by itself hold a late /watch past the server's 10 s
+// WriteTimeout. The registration's own store calls are not part of it (they
+// keep their own timeouts); when they are slow, less of the budget is left
+// for the hand-over, and a hand-over cut short is counted as publish_failed.
+const defaultLateServeTimeout = 8 * time.Second
+
+// LateRegistrationDeps wires late registration recovery into /watch. Pass
+// nil, or a nil CallbackProducer, to leave /watch serving nothing for mined
+// txids (the pre-recovery behavior).
+type LateRegistrationDeps struct {
+	CallbackProducer *kafka.Producer
+	// ExpectedStumps and SubtreeCounter are the stores the subtree workers
+	// use. Pass a nil ExpectedStumps when block.emitExpectedStumpSet is off.
+	ExpectedStumps store.ExpectedStumpStore
+	SubtreeCounter store.SubtreeCounterStore
+	// Enabled should be BlockConfig.LateRegistrationRecoveryEnabled().
+	Enabled bool
+}
+
+// SetLateRegistrationDeps wires the callback producer, stores and switch for
+// late registration recovery. Safe to call before or after Init.
+func (s *Server) SetLateRegistrationDeps(deps *LateRegistrationDeps) {
+	if deps == nil {
+		return
+	}
+	if deps.CallbackProducer != nil {
+		s.callbackProducer = deps.CallbackProducer
+	}
+	s.lateExpectedStumps = deps.ExpectedStumps
+	s.lateCounter = deps.SubtreeCounter
+	s.lateRegistrationEnabled = deps.Enabled
+}
+
+// SetUpLateRegistration wires late registration recovery into /watch from
+// cfg, for the binaries that serve the API. With
+// block.lateRegistrationRecovery off it does nothing: no callback producer is
+// created, so the callback topic is not a startup dependency. The returned
+// func closes what it created; it is nil only with an error.
+func (s *Server) SetUpLateRegistration(cfg *config.Config, reg *store.Registry, logger *slog.Logger) (func(), error) {
+	if !cfg.Block.LateRegistrationRecoveryEnabled() {
+		return func() {}, nil
+	}
+	producer, err := kafka.NewProducer(cfg.Kafka.Brokers, cfg.Kafka.CallbackTopic, cfg.Kafka.TopicPartitions(), cfg.Kafka.TopicRetention(), logger)
+	if err != nil {
+		return nil, fmt.Errorf("creating the callback producer for late registration recovery: %w", err)
+	}
+	// The expected-STUMP set is recorded and attached only while
+	// block.emitExpectedStumpSet is on; late registrations follow that switch.
+	var expected store.ExpectedStumpStore
+	if cfg.Block.EmitExpectedStumpSetEnabled() {
+		expected = reg.ExpectedStump
+	}
+	s.SetLateRegistrationDeps(&LateRegistrationDeps{
+		CallbackProducer: producer,
+		ExpectedStumps:   expected,
+		SubtreeCounter:   reg.SubtreeCounter,
+		Enabled:          true,
+	})
+	return func() { _ = producer.Close() }, nil
 }
 
 // reprocessBlockProducer is the minimal kafka.Producer surface the /reprocess

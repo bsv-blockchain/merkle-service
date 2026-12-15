@@ -43,7 +43,7 @@ func clearConfigEnv(t *testing.T) {
 		"SUBTREE_MAX_ATTEMPTS",
 		"BLOCK_WORKER_POOL_SIZE", "BLOCK_POST_MINE_TTL_SEC",
 		"BLOCK_RETRY_BACKOFF_BASE_MS", "BLOCK_NOT_FOUND_MAX_ATTEMPTS",
-		"BLOCK_EMIT_EXPECTED_STUMP_SET",
+		"BLOCK_EMIT_EXPECTED_STUMP_SET", "BLOCK_LATE_REGISTRATION_RECOVERY",
 		"CALLBACK_MAX_RETRIES", "CALLBACK_BACKOFF_BASE_SEC",
 		"CALLBACK_TIMEOUT_SEC", "CALLBACK_SEEN_THRESHOLD",
 		"CALLBACK_MAX_BODY_BYTES",
@@ -952,5 +952,66 @@ func TestLoad_CallbackMaxBodyBytesEnvOverride(t *testing.T) {
 	}
 	if cfg.Callback.MaxBodyBytes != 134217728 {
 		t.Errorf("Callback.MaxBodyBytes: expected 134217728, got %d", cfg.Callback.MaxBodyBytes)
+	}
+}
+
+// TestLoad_LateRegistrationRecovery_DefaultFalse: late registration recovery
+// is opt-in (the callback-delivery consumer must be upgraded first).
+func TestLoad_LateRegistrationRecovery_DefaultFalse(t *testing.T) {
+	clearConfigEnv(t)
+	isolateFromRepoConfig(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.Block.LateRegistrationRecovery == nil {
+		t.Fatal("Block.LateRegistrationRecovery: expected non-nil after Load() (default registered), got nil")
+	}
+	if cfg.Block.LateRegistrationRecoveryEnabled() {
+		t.Error("Block.LateRegistrationRecoveryEnabled(): expected false by default, got true")
+	}
+}
+
+// TestLoad_LateRegistrationRecovery_EnvOverride: an explicit "true" is the
+// only way to enable, and an explicit "false" round-trips.
+func TestLoad_LateRegistrationRecovery_EnvOverride(t *testing.T) {
+	tests := []struct {
+		name    string
+		envVal  string
+		enabled bool
+	}{
+		{"explicit false disables", "false", false},
+		{"explicit true enables", envTrue, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			isolateFromRepoConfig(t)
+			_ = os.Setenv("BLOCK_LATE_REGISTRATION_RECOVERY", tt.envVal)
+			defer clearConfigEnv(t)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() failed: %v", err)
+			}
+			if got := cfg.Block.LateRegistrationRecoveryEnabled(); got != tt.enabled {
+				t.Errorf("LateRegistrationRecoveryEnabled() with env=%q: expected %v, got %v", tt.envVal, tt.enabled, got)
+			}
+		})
+	}
+}
+
+// TestBlockConfig_LateRegistrationRecoveryEnabled_ZeroValue locks in the
+// nil-means-disabled contract for a BlockConfig built without Load().
+func TestBlockConfig_LateRegistrationRecoveryEnabled_ZeroValue(t *testing.T) {
+	var b BlockConfig
+	if b.LateRegistrationRecoveryEnabled() {
+		t.Error("zero-valued BlockConfig: expected LateRegistrationRecoveryEnabled() false, got true")
+	}
+	on := true
+	b.LateRegistrationRecovery = &on
+	if !b.LateRegistrationRecoveryEnabled() {
+		t.Error("explicit true: expected LateRegistrationRecoveryEnabled() true, got false")
 	}
 }

@@ -84,6 +84,13 @@ func main() {
 		FallbackDataHubURLs: cfg.DataHub.FallbackURLs,
 		DedupStore:          registry.CallbackDedup,
 	})
+	// Late registration recovery: /watch for an already-mined txid is served
+	// with a STUMP and a BLOCK_PROCESSED on the callback topic.
+	closeLateRegistration, err := apiServer.SetUpLateRegistration(cfg, registry, logger)
+	if err != nil {
+		log.Fatal("failed to set up late registration recovery: ", err)
+	}
+	defer closeLateRegistration()
 	p2pClient := p2p.NewClient(
 		cfg.P2P,
 		subtreeProducer,
