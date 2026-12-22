@@ -4,10 +4,10 @@ go 1.27.3
 
 require (
 	github.com/aerospike/aerospike-client-go/v8 v8.10.0
-	github.com/bsv-blockchain/go-bt/v2 v2.7.7
-	github.com/bsv-blockchain/go-sdk v1.7.12
-	github.com/bsv-blockchain/go-subtree v1.7.2
-	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.7
+	github.com/bsv-blockchain/go-bt/v2 v2.7.8
+	github.com/bsv-blockchain/go-sdk v1.7.14
+	github.com/bsv-blockchain/go-subtree v1.7.3
+	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.8
 	github.com/bsv-blockchain/teranode v0.16.1
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/go-chi/chi/v5 v5.5.0
@@ -69,9 +69,9 @@ require (
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
 	github.com/bsv-blockchain/go-chaincfg v1.7.1 // indirect
 	github.com/bsv-blockchain/go-lockfree-queue v1.2.1 // indirect
-	github.com/bsv-blockchain/go-p2p-message-bus v0.3.5 // indirect
+	github.com/bsv-blockchain/go-p2p-message-bus v0.3.6 // indirect
 	github.com/bsv-blockchain/go-safe-conversion v1.2.1 // indirect
-	github.com/bsv-blockchain/go-tx-map v1.5.2 // indirect
+	github.com/bsv-blockchain/go-tx-map v1.5.3 // indirect
 	github.com/bsv-blockchain/go-wire v1.5.2 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
