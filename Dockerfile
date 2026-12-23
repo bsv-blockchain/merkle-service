@@ -3,7 +3,7 @@
 
 # Pinned by multi-arch manifest-list (OCI image index) digest so the digest
 # resolves the correct per-platform manifest on every build OS/arch.
-FROM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 ARG VERSION=dev
 
@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 go build -ldflags "-X github.com/bsv-blockchain/merkle-service
 RUN CGO_ENABLED=0 go build -ldflags "-X github.com/bsv-blockchain/merkle-service/internal/version.Version=${VERSION}" -o /bin/watch ./cmd/watch
 
 # Runtime image with all binaries.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /bin/ /usr/local/bin/
