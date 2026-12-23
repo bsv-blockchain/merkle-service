@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -424,5 +425,65 @@ func TestRegistrationStore_RepeatServeFailsForAStoredURL_IsNotAnError(t *testing
 	again := 0
 	if late, err := s.AddServingLate(lateTxID, "http://other", "", func(storepkg.MinedMark) error { again++; return nil }); err != nil || !late || again != 1 {
 		t.Fatalf("another new URL = late %v, served %d, err %v; want it served from the kept mark", late, again, err)
+	}
+}
+
+// TestRegistrationStore_MinedMark_ReWatchReArms: a URL already on a marked row
+// watching again (a subscriber following its tx after a reorg) re-arms the
+// row — expires_at cleared, mark dropped — so the tx is still watched when it
+// is mined again past the post-mine TTL. A new URL on the same row keeps the
+// TTL (TestRegistrationStore_MinedMark_ReAddKeepsTTL).
+func TestRegistrationStore_MinedMark_ReWatchReArms(t *testing.T) {
+	db, d := newTestDB(t)
+	s := newRegistrationStore(db, d, 0)
+	if err := s.Add("tx1", "http://cb1", "tok"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := s.BatchMarkMined(map[string]storepkg.MinedMark{"tx1": {BlockHash: "orphan", Path: []byte{9}}}, time.Hour); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	if err := s.Add("tx1", "http://cb1", "tok"); err != nil {
+		t.Fatalf("re-watch: %v", err)
+	}
+	var expires, mark sql.NullString
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT expires_at, mined_block_hash FROM registrations WHERE txid = 'tx1'").Scan(&expires, &mark); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if expires.Valid || mark.Valid {
+		t.Errorf("re-watch must re-arm the row: expires_at=%v mined_block_hash=%v, want both NULL", expires, mark)
+	}
+}
+
+// TestRegistrationStore_ServedLateKeepsTTLWhenURLStoredMeanwhile: a late
+// registration whose URL a concurrent identical /watch stores while the mark
+// is being served is still the late registration — it keeps the post-mine
+// TTL, as on Aerospike, instead of re-arming the row like a re-watch.
+func TestRegistrationStore_ServedLateKeepsTTLWhenURLStoredMeanwhile(t *testing.T) {
+	db, d := newTestDB(t)
+	s := newRegistrationStore(db, d, 0)
+	if err := s.Add(lateTxID, "http://cb1", ""); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := s.BatchMarkMined(map[string]storepkg.MinedMark{lateTxID: {BlockHash: "blk", Path: []byte{9}}}, time.Hour); err != nil {
+		t.Fatalf("BatchMarkMined: %v", err)
+	}
+	var before string
+	if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = '"+lateTxID+"'").Scan(&before); err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+	serve := func(storepkg.MinedMark) error {
+		// The concurrent identical /watch, landing while this one serves.
+		return s.Add(lateTxID, "http://late", "")
+	}
+	if late, err := s.AddServingLate(lateTxID, "http://late", "", serve); err != nil || !late {
+		t.Fatalf("late = %v, err %v; want true, nil", late, err)
+	}
+	var after sql.NullString
+	if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = '"+lateTxID+"'").Scan(&after); err != nil {
+		t.Fatalf("re-read expires_at: %v", err)
+	}
+	if !after.Valid || after.String != before {
+		t.Errorf("a served late registration must keep the post-mine TTL: %q -> %v", before, after)
 	}
 }

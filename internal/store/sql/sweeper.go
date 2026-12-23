@@ -70,6 +70,12 @@ type sweeper struct {
 	logger       *slog.Logger
 	done         chan struct{}
 	once         sync.Once
+
+	// afterParentDelete, when set, runs inside a child-cascading batch after
+	// its parents are deleted and before their children are. Tests only — it
+	// is how a concurrent re-registration is interleaved with a batch that
+	// holds its rows.
+	afterParentDelete func(table string)
 }
 
 func newSweeper(db *sql.DB, d *dialect, interval, urlRetention time.Duration, logger *slog.Logger) *sweeper {
@@ -208,10 +214,22 @@ func (s *sweeper) sweepTable(ctx context.Context, t ttlTable) (int64, error) {
 //
 // For tables without children we delete by rowid/ctid in a single statement.
 // When children are present we must delete the matching child rows in the
-// same transaction; doing so requires a stable set of parent keys shared by
-// both DELETEs (otherwise the parent and child DELETEs could race against
-// the LIMIT and leave orphans). We solve that by selecting the expired
-// parent keys first, then deleting children and parents using IN (those keys).
+// same transaction, for exactly the parents this batch deleted (otherwise
+// the parent and child DELETEs could race against the LIMIT and leave
+// orphans). So the parents go first, in one statement that re-checks expiry
+// on every row it deletes and returns the keys it removed, and the children
+// follow for those keys only.
+//
+// The re-check is what keeps a concurrent re-registration safe. A /watch that
+// re-arms an expired registration (expires_at = NULL) and the sweep meet on
+// the parent row: if the re-arm commits first, the DELETE — waiting for its
+// row lock on Postgres — re-evaluates `expires_at` on the committed row and
+// leaves it alone; if the DELETE gets the row first, the re-arm's upsert
+// waits for this batch to commit and then inserts the row afresh, together
+// with its callback rows, none of which this batch can see or delete. There
+// is no window between choosing the keys and deleting them for a writer to
+// fall into, on either dialect: SQLite runs the single DELETE under its
+// database write lock.
 func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (int64, error) {
 	if len(t.children) == 0 {
 		return s.sweepParentByPhysicalRowID(ctx, t.parent, batch)
@@ -223,25 +241,22 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Snapshot up to `batch` expired parent keys. Holding the txn means
-	//    concurrent writers may block (sqlite) or wait for row locks
-	//    (postgres) but we never delete a child whose parent we won't also
-	//    delete in this same batch.
-	var selectQ string
+	// 1. Delete up to `batch` expired parents, returning their keys. The
+	//    expiry predicate sits on the DELETE itself, not only in the key
+	//    subquery: Postgres re-evaluates the DELETE's own conditions on a
+	//    row that changed while it waited for the row lock, but not the
+	//    subquery's snapshot.
+	expired := "expires_at IS NOT NULL AND expires_at < " + s.d.now
 	if isPostgres(s.d) {
-		selectQ = fmt.Sprintf(
-			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < now() LIMIT %d",
-			t.parentKey, t.parent, batch,
-		)
-	} else {
-		selectQ = fmt.Sprintf(
-			"SELECT %s FROM %s WHERE expires_at IS NOT NULL AND expires_at < %s LIMIT %d",
-			t.parentKey, t.parent, s.d.now, batch,
-		)
+		expired = "expires_at IS NOT NULL AND expires_at < now()"
 	}
-	rows, err := tx.QueryContext(ctx, selectQ)
+	deleteParents := fmt.Sprintf( //nolint:gosec // internal table/column names, no user input
+		"DELETE FROM %[1]s WHERE %[2]s IN (SELECT %[2]s FROM %[1]s WHERE %[3]s LIMIT %[4]d) AND %[3]s RETURNING %[2]s",
+		t.parent, t.parentKey, expired, batch,
+	)
+	rows, err := tx.QueryContext(ctx, deleteParents)
 	if err != nil {
-		return 0, fmt.Errorf("select expired %s keys: %w", t.parent, err)
+		return 0, fmt.Errorf("delete expired %s: %w", t.parent, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var keys []interface{}
@@ -255,35 +270,30 @@ func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (i
 	if err = rows.Err(); err != nil {
 		return 0, err
 	}
+	_ = rows.Close()
 	if len(keys) == 0 {
 		return 0, nil
 	}
+	if s.afterParentDelete != nil {
+		s.afterParentDelete(t.parent)
+	}
 
+	// 2. Delete the child rows of exactly those parents.
 	placeholders := make([]string, len(keys))
 	for i := range keys {
 		placeholders[i] = s.d.placeholder(i + 1)
 	}
 	inList := strings.Join(placeholders, ", ")
-
-	// 2. Delete child rows for those parents.
 	for _, c := range t.children {
 		q := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)", c.table, c.fk, inList) //nolint:gosec // internal table/column names, no user input
 		if _, err = tx.ExecContext(ctx, q, keys...); err != nil {
 			return 0, fmt.Errorf("delete children %s: %w", c.table, err)
 		}
 	}
-
-	// 3. Delete the parents themselves.
-	q := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)", t.parent, t.parentKey, inList) //nolint:gosec // internal table/column names, no user input
-	res, err := tx.ExecContext(ctx, q, keys...)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	return n, nil
+	return int64(len(keys)), nil
 }
 
 // sweepParentByPhysicalRowID deletes a batch of expired rows from a
