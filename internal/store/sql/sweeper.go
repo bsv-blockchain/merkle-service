@@ -230,6 +230,13 @@ func (s *sweeper) sweepTable(ctx context.Context, t ttlTable) (int64, error) {
 // is no window between choosing the keys and deleting them for a writer to
 // fall into, on either dialect: SQLite runs the single DELETE under its
 // database write lock.
+//
+// Lock order: a batch locks parent rows, then their children. Every other
+// transaction that writes both must lock the parent first too (registration
+// Add, seenCounter Increment and BatchDelete, callbackAccumulator
+// ReadAndDelete). One that locks a child first and then waits for a parent
+// this batch holds deadlocks with it on Postgres, and if the batch is the
+// side aborted, every expiry in it is rolled back until the next tick.
 func (s *sweeper) sweepTableBatch(ctx context.Context, t ttlTable, batch int) (int64, error) {
 	if len(t.children) == 0 {
 		return s.sweepParentByPhysicalRowID(ctx, t.parent, batch)

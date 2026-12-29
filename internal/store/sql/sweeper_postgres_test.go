@@ -82,6 +82,75 @@ func TestSweeper_PostgresWaitsForReArmAndKeepsRow(t *testing.T) {
 	}
 }
 
+// TestSweeper_PostgresSeenCounterMineTimeDeleteDuringSweep: the mine-time
+// BatchDelete of a seen counter lands while a sweep batch holds that counter
+// among other expired ones. Both must lock the parent row before its subtree
+// rows: in the opposite order each waits for the other, Postgres aborts one
+// as a deadlock, and an aborted sweep rolls back the batch, leaving unrelated
+// expired counters behind.
+func TestSweeper_PostgresSeenCounterMineTimeDeleteDuringSweep(t *testing.T) {
+	db := openTestPostgres(t)
+	d := postgresDialect()
+	sc := newSeenCounter(db, d, 2, 60)
+	for _, txid := range []string{"tx-mined", "tx-other"} {
+		for _, subtree := range []string{"st1", "st2"} {
+			if _, err := sc.Increment(txid, subtree); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := db.ExecContext(context.Background(),
+		"UPDATE seen_counters SET expires_at = now() - interval '1 minute'"); err != nil {
+		t.Fatal(err)
+	}
+
+	var table ttlTable
+	for _, tt := range ttlTables {
+		if tt.parent == "seen_counters" {
+			table = tt
+		}
+	}
+	deleteDone := make(chan error, 1)
+	fired := false
+	sw := newSweeper(db, d, time.Hour, time.Hour,
+		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+	sw.afterParentDelete = func(string) {
+		if fired {
+			return
+		}
+		fired = true
+		// The block carrying tx-mined is processed while the batch still
+		// holds its deleted parent rows.
+		go func() { deleteDone <- sc.BatchDelete([]string{"tx-mined"}) }()
+		waitForLockWaiter(t, db, deleteDone)
+	}
+	swept, sweepErr := sw.sweepTable(context.Background(), table)
+	if !fired {
+		t.Fatal("the sweep never deleted the expired counters")
+	}
+	var deleteErr error
+	select {
+	case deleteErr = <-deleteDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the mine-time delete never completed")
+	}
+	if sweepErr != nil || deleteErr != nil {
+		t.Fatalf("sweep err %v, mine-time delete err %v; want both to succeed", sweepErr, deleteErr)
+	}
+	if swept != 2 {
+		t.Errorf("sweep deleted %d counters, want both expired ones", swept)
+	}
+	var parents, children int
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT (SELECT count(*) FROM seen_counters), (SELECT count(*) FROM seen_counter_subtrees)",
+	).Scan(&parents, &children); err != nil {
+		t.Fatal(err)
+	}
+	if parents != 0 || children != 0 {
+		t.Errorf("left %d counters and %d subtree rows, want none", parents, children)
+	}
+}
+
 // waitForLockWaiter blocks until some backend on the test database waits on a
 // heavyweight lock (a row lock held by another transaction), failing the test
 // after 10s. finished, when set, fails the test if it delivers first: the
