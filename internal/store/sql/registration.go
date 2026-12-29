@@ -47,8 +47,16 @@ const addServeMaxAttempts = 5
 // the row), is not late, and drops the mark (see the interface). When
 // maxCallbacksPerTxID > 0, exceeding the cap returns
 // store.ErrMaxCallbacksPerTxIDExceeded — the API layer maps this to HTTP 429.
-// expires_at is never touched here: INSERT ... ON CONFLICT DO NOTHING leaves
-// the post-mine TTL of an existing row alone.
+//
+// TTL: a URL already on the row watching again re-arms it — expires_at is
+// cleared, so the post-mine TTL no longer applies and the tx is watched until
+// its next mine. That is how a subscriber follows its tx after a reorg: the
+// re-mine can land well after the post-mine TTL (mainnet 973522, 2026-10-31),
+// and the Aerospike store re-arms the same way. Every other write leaves the
+// TTL alone: a late registration served from the mark keeps it, as on
+// Aerospike. So does a new URL on a mined row; that one differs from
+// Aerospike, which re-arms such a record (and drops its mark) when the URL is
+// written without a serve.
 //
 // serveLate (a Kafka publish) never runs inside a transaction: holding the
 // parent-row lock — on SQLite the global write lock — across a slow publish
@@ -65,15 +73,17 @@ const addServeMaxAttempts = 5
 // URL ends up not registered in that case, when the write itself fails, and
 // when the mark keeps changing for addServeMaxAttempts passes.
 //
-// Concurrency: on Postgres, when the cap is on or serveLate is set,
-// readMinedMark takes a SELECT ... FOR UPDATE on the parent `registrations`
-// row, held to commit, so two concurrent Add calls for the same txid can't
+// Concurrency: on Postgres the parent-row upsert at the start of each
+// transaction locks an existing `registrations` row to commit (a row the
+// transaction creates is invisible to everyone else until then), so two
+// concurrent Add calls for the same txid can't
 // both observe count == max-1 and both succeed, and a subtree worker's
 // mined-mark write cannot slip between the mark read and the URL insert of
 // one transaction (it either waits for this commit, so its post-mark re-read
-// sees the URL, or committed first, so the mark read sees it). On SQLite the database serializes writers globally (BEGIN IMMEDIATE in
-// the driver), so the count-then-insert pair is already atomic without an
-// explicit lock.
+// sees the URL, or committed first, so the mark read sees it), and the
+// sweeper cannot delete the row under the URL insert. On SQLite the database
+// serializes writers globally, so the count-then-insert pair is already
+// atomic without an explicit lock.
 func (s *registrationStore) AddServingLate(txid, callbackURL, callbackToken string, serveLate func(storepkg.MinedMark) error) (bool, error) {
 	var served *storepkg.MinedMark
 	for attempt := 0; attempt < addServeMaxAttempts; attempt++ {
@@ -118,32 +128,40 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Create the row, or lock it when it exists: on Postgres the DO UPDATE
+	// locks an existing row even though its WHERE (always false) lets it
+	// change nothing, and the lock is held to commit. That serializes the
+	// whole Add with every other
+	// Add for the txid, and with the sweeper, which locks the expired rows it
+	// is about to delete (sweepTableBatch): a sweep that selected this row
+	// first makes the insert wait, and once the row is gone it is inserted
+	// afresh — no URL is stored under a parent the sweep then deletes.
+	//
+	// Nothing is decided from this statement's own snapshot. It is taken
+	// before any wait for the lock, so it can miss a URL that the transaction
+	// holding the row committed meanwhile. Every statement after it reads
+	// with a snapshot taken under the lock and so sees that commit: the mark,
+	// the expiry and the URL probe below agree with each other.
 	insertReg := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"INSERT INTO registrations (txid) VALUES (%s)%s",
-		s.d.placeholder(1), s.d.onConflictDoNothing,
+		"INSERT INTO registrations (txid) VALUES (%s) ON CONFLICT (txid) DO UPDATE SET expires_at = registrations.expires_at WHERE 1 = 0",
+		s.d.placeholder(1),
 	)
 	if _, err := tx.ExecContext(ctx, insertReg, txid); err != nil {
 		return false, nil, false, fmt.Errorf("insert registration: %w", err)
 	}
 
-	// The parent-row lock (Postgres) is only needed for the cap's count +
-	// insert and, when this call can serve, against the subtree worker's mark
-	// write (see the concurrency note on AddServingLate); with neither, Add
-	// takes no lock, as before late registration recovery. Without it, an
-	// insert that straddles a worker's mark write and post-mark re-read is
-	// not folded by the worker either; with serving off it then needs
-	// /reprocess, as before.
-	mark, mined, markErr := s.readMinedMark(ctx, tx, txid, canServe || s.maxCallbacksPerTxID > 0)
+	mark, mined, expiring, markErr := s.readMinedMark(ctx, tx, txid)
 	if markErr != nil {
 		return false, nil, false, markErr
 	}
 
-	// The probe runs when the cap needs it or when the row is mined: a URL
-	// that is already registered is not a late registration,
-	// e.g. a subscriber watching its tx again after a reorg.
-	if s.maxCallbacksPerTxID > 0 || mined {
-		// With the cap on (or when this call can serve) the parent row is
-		// already locked on Postgres (readMinedMark above), so the count +
+	// The probe runs when the cap needs it, or when the row is mined or
+	// expiring: a URL that is already registered is not a late registration
+	// and re-arms the row, e.g. a subscriber watching its tx again after a
+	// reorg.
+	if s.maxCallbacksPerTxID > 0 || mined || expiring {
+		// The parent row is already locked on Postgres (the upsert above),
+		// so the count +
 		// insert below race safely against concurrent registrations for the
 		// same txid.
 
@@ -173,18 +191,21 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 			if _, updateErr := tx.ExecContext(ctx, updateTokenQ, callbackToken, txid, callbackURL); updateErr != nil {
 				return false, nil, false, fmt.Errorf("refresh callback token: %w", updateErr)
 			}
-			if mined && served == nil {
-				// A URL already on a mined row watching again is following its
-				// tx after a reorg, so the mark may name an orphaned block.
-				// Drop it; the next mine stamps a fresh one. Not after a serve:
-				// then this call is the late registration, and a concurrent
-				// identical /watch stored the URL first.
-				clearQ := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-					"UPDATE registrations SET mined_block_hash = NULL, mined_block_height = NULL, mined_subtree_index = NULL, mined_path = NULL WHERE txid = %s",
+			if served == nil && (mined || expiring) {
+				// A URL already on the row watching again is following its tx
+				// after a reorg: re-arm the row (see TTL on AddServingLate)
+				// and drop the mark, which may name an orphaned block; the
+				// next mine stamps a fresh one. One statement, decided by the
+				// probe above, so the two never part. Not after a serve: then
+				// this call is the late registration, a concurrent identical
+				// /watch stored the URL first, and the row keeps the
+				// post-mine TTL and the mark.
+				rearmQ := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
+					"UPDATE registrations SET expires_at = NULL, mined_block_hash = NULL, mined_block_height = NULL, mined_subtree_index = NULL, mined_path = NULL WHERE txid = %s",
 					s.d.placeholder(1),
 				)
-				if _, clearErr := tx.ExecContext(ctx, clearQ, txid); clearErr != nil {
-					return false, nil, false, fmt.Errorf("clear mined mark: %w", clearErr)
+				if _, rearmErr := tx.ExecContext(ctx, rearmQ, txid); rearmErr != nil {
+					return false, nil, false, fmt.Errorf("re-arm registration: %w", rearmErr)
 				}
 			}
 			return false, nil, false, tx.Commit()
@@ -230,33 +251,32 @@ func (s *registrationStore) addOnce(txid, callbackURL, callbackToken string, can
 }
 
 // readMinedMark reads the mined mark columns of a registrations row inside
-// the caller's transaction. mined is false when the row has no mark. With
-// lock set, Postgres locks the row for the rest of the transaction (see the
-// concurrency note on AddServingLate); SQLite serializes writers globally, so
-// no lock is needed there.
-func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string, lock bool) (storepkg.MinedMark, bool, error) {
-	forUpdate := ""
-	if lock && isPostgres(s.d) {
-		forUpdate = " FOR UPDATE"
-	}
+// the caller's transaction. mined is false when the row has no mark; expiring
+// reports a set expires_at. It takes no lock of its own: the upsert that opens
+// the transaction already holds an existing row (see the concurrency note on
+// AddServingLate).
+func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid string) (mark storepkg.MinedMark, mined, expiring bool, err error) {
 	q := fmt.Sprintf( //nolint:gosec // SQL built from internal placeholder functions, no user input
-		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path FROM registrations WHERE txid = %s%s",
-		s.d.placeholder(1), forUpdate,
+		"SELECT mined_block_hash, mined_block_height, mined_subtree_index, mined_path, "+
+			"CASE WHEN expires_at IS NULL THEN 0 ELSE 1 END FROM registrations WHERE txid = %s",
+		s.d.placeholder(1),
 	)
 	var (
 		blockHash sql.NullString
 		height    sql.NullInt64
 		index     sql.NullInt64
 		path      []byte
+		hasExpiry int
 	)
-	if err := tx.QueryRowContext(ctx, q, txid).Scan(&blockHash, &height, &index, &path); err != nil {
+	if err := tx.QueryRowContext(ctx, q, txid).Scan(&blockHash, &height, &index, &path, &hasExpiry); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return storepkg.MinedMark{}, false, nil
+			return storepkg.MinedMark{}, false, false, nil
 		}
-		return storepkg.MinedMark{}, false, fmt.Errorf("read mined mark: %w", err)
+		return storepkg.MinedMark{}, false, false, fmt.Errorf("read mined mark: %w", err)
 	}
+	expiring = hasExpiry == 1
 	if !blockHash.Valid || blockHash.String == "" || len(path) == 0 {
-		return storepkg.MinedMark{}, false, nil
+		return storepkg.MinedMark{}, false, expiring, nil
 	}
 	h := height.Int64
 	if h < 0 {
@@ -267,7 +287,7 @@ func (s *registrationStore) readMinedMark(ctx context.Context, tx *sql.Tx, txid 
 		BlockHeight:  uint64(h),
 		SubtreeIndex: int(index.Int64),
 		Path:         path,
-	}, true, nil
+	}, true, expiring, nil
 }
 
 func (s *registrationStore) Get(txid string) ([]storepkg.CallbackEntry, error) {

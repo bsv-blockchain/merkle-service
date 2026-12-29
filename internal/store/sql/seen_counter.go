@@ -173,8 +173,8 @@ func (s *seenCounter) BatchDelete(txids []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	qChildren := fmt.Sprintf("DELETE FROM seen_counter_subtrees WHERE txid = %s", s.d.placeholder(1))
 	qParent := fmt.Sprintf("DELETE FROM seen_counters WHERE txid = %s", s.d.placeholder(1))
+	qChildren := fmt.Sprintf("DELETE FROM seen_counter_subtrees WHERE txid = %s", s.d.placeholder(1))
 
 	// Children + parent go in ONE transaction per txid (no FK cascade in the
 	// schema): unpaired deletes could interleave with a concurrent Increment
@@ -183,26 +183,35 @@ func (s *seenCounter) BatchDelete(txids []string) error {
 	// best-effort contract — a failure on one txid doesn't roll back the rest.
 	var firstErr error
 	for _, txid := range txids {
-		if err := s.deleteOne(ctx, qChildren, qParent, txid); err != nil && firstErr == nil {
+		if err := s.deleteOne(ctx, qParent, qChildren, txid); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-// deleteOne atomically removes one txid's child rows and parent counter row.
-func (s *seenCounter) deleteOne(ctx context.Context, qChildren, qParent, txid string) error {
+// deleteOne atomically removes one txid's parent counter row and child rows.
+//
+// The parent goes first. Every writer of a counter locks the parent row
+// before its subtree rows — Increment's upsert and the sweeper's batch
+// (sweepTableBatch) both do — and so must this delete: locking a subtree row
+// first and then waiting for a parent held by a sweep batch that is about to
+// delete the same subtree rows is a deadlock on Postgres, and the aborted
+// side may be the sweep, rolling back its whole batch. Once the parent is
+// locked, the child DELETE (a new statement, so a fresh snapshot on Postgres)
+// also removes subtree rows an Increment committed while this waited.
+func (s *seenCounter) deleteOne(ctx context.Context, qParent, qChildren, txid string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin delete seen counter tx for %s: %w", txid, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, qChildren, txid); err != nil {
-		return fmt.Errorf("delete seen counter subtrees for %s: %w", txid, err)
-	}
 	if _, err := tx.ExecContext(ctx, qParent, txid); err != nil {
 		return fmt.Errorf("delete seen counter for %s: %w", txid, err)
+	}
+	if _, err := tx.ExecContext(ctx, qChildren, txid); err != nil {
+		return fmt.Errorf("delete seen counter subtrees for %s: %w", txid, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit delete seen counter for %s: %w", txid, err)

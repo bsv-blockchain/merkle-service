@@ -103,9 +103,9 @@ The late messages SHALL set `bypassDedup` and carry `txidSetHash`.
 - **THEN** the token is refreshed, nothing is published, and the record's
   mined mark is dropped (it may name an orphaned block), so a later new URL is
   not served from it; the next mine stamps a fresh mark
-- **AND** on Aerospike the record is re-armed as by any re-registration
-  (namespace default TTL), so a re-mine after the post-mine TTL is still seen;
-  the SQL backend leaves `expires_at` as it is
+- **AND** the record is re-armed, so a re-mine after the post-mine TTL is
+  still seen: on Aerospike as by any re-registration (namespace default TTL),
+  on the SQL backend by clearing `expires_at`
 
 #### Scenario: Not yet mined
 - **WHEN** /watch is called for a txid whose record has no mined mark
