@@ -239,8 +239,10 @@ since only its stored registration lets a later `/reprocess` find it, and
 drops the mark, which would otherwise outlive its post-mine TTL. Record
 creation keeps the namespace default. The SQL backend re-arms only a
 re-watch, by clearing `expires_at` (bsv-blockchain/merkle-service#281); it
-probes the URL when the row is mined so the late/not-late rule and the
-re-watch's mark drop hold the same way. A new URL, served or not, leaves the
+probes the URL when the row is mined or expiring, after locking the row, and
+decides the late/not-late rule, the re-watch's re-arm and its mark drop from
+that one probe, so a re-watch never drops the mark and keeps the post-mine
+TTL or the reverse. A new URL, served or not, leaves the
 row's expiry as it is, and one that is not served also leaves the mark:
 without a re-arm the mark still ends with the row.
 
