@@ -64,8 +64,8 @@ github.com/bsv-blockchain/go-batcher/v2 v2.1.2 h1:YcLnCUKDcXP38FIJqlXlFLDEoFghPM
 github.com/bsv-blockchain/go-batcher/v2 v2.1.2/go.mod h1:UjWVYwZsYncSI4yDLw/QHnWGo589ruxWtrtDqFf/fm4=
 github.com/bsv-blockchain/go-bc v1.2.1 h1:dv+Z3iY/bmc2O0z1Wr07Bpa5tYMaKrv32zQC1vwRmhU=
 github.com/bsv-blockchain/go-bc v1.2.1/go.mod h1:yoQEfO3hwwHgQixDgBYAZJqYFFg8wdSSo6UamLJVe34=
-github.com/bsv-blockchain/go-bt/v2 v2.7.8 h1:OvdgarAKBqi0221qS0tnFBnXgxvsobpuSn9GgUakDlE=
-github.com/bsv-blockchain/go-bt/v2 v2.7.8/go.mod h1:cLvLQbS68sNZg825InyEAuV5CWS0ntqWp3R/wPagHSw=
+github.com/bsv-blockchain/go-bt/v2 v2.7.9 h1:sMyKY0yY+/LncGyEBjZQymaXfkpFZMQZQ5f7Ry/Yqso=
+github.com/bsv-blockchain/go-bt/v2 v2.7.9/go.mod h1:v9EIvQDcBrFEOLdgguDPHDjBjHAXox/VLKJv9Ch45EE=
 github.com/bsv-blockchain/go-chaincfg v1.7.1 h1:qlNn4O+K9WCOdQ2MukZeLpzp5EZYj+Jv6VtnPepr8uo=
 github.com/bsv-blockchain/go-chaincfg v1.7.1/go.mod h1:8JfKvJzJPbZVAt3NX9naG1GuU/Na5mDJCCjiKc5jdD4=
 github.com/bsv-blockchain/go-lockfree-queue v1.2.1 h1:IvBKL7S2yAzUnCHgo9LAscch3sDJBy3DXwU5BeMR5mY=
@@ -531,8 +531,8 @@ github.com/tklauser/go-sysconf v0.4.0 h1:7H0uAN+7RkwWRaxhYXDLqa5V3LPrJeV8wmD9dRU
 github.com/tklauser/go-sysconf v0.4.0/go.mod h1:8mTNWyog7H+MpKijp4VmKJAd2bbYQ2zuUwkYRbUArPI=
 github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqob4=
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
-github.com/twmb/franz-go v1.22.4 h1:S2jKmbOv9JLHJ3OUhECdj7p1KJp1Q31q3IT4rmnY4ow=
-github.com/twmb/franz-go v1.22.4/go.mod h1:GDP79AyB2DrlpZ7+/B4ah1F4mSNCLeT2pbRxRj1ygbk=
+github.com/twmb/franz-go v1.22.5 h1:j3znfWxoDZa3LnIzPBIY3aEZMTUG2f4V5l/mCmF7164=
+github.com/twmb/franz-go v1.22.5/go.mod h1:Qu1uw7FWonC9hwynbBSSsoRY3C4m6PKqJw/CZaOOqKM=
 github.com/twmb/franz-go/pkg/kadm v1.20.1 h1:tYEHkPXG/2v//26wpQKVG/5rAqppO6ZxRQtcukw4p8o=
 github.com/twmb/franz-go/pkg/kadm v1.20.1/go.mod h1:Uo324Acdk0d9V2O52/sCkjEBU5zwn9FFXyGlPnMopAw=
 github.com/twmb/franz-go/pkg/kfake v0.0.0-20261022190701-123ec885bc97 h1:AH+nRdlFPJbKz78yyTOdz/DdepEUqy0qQDheckIv7G8=
@@ -616,8 +616,8 @@ golang.org/x/crypto v0.0.0-20190611184440-5c40567a22f8/go.mod h1:yigFU9vqHzYiE8U
 golang.org/x/crypto v0.0.0-20191011191535-87dc89f01550/go.mod h1:yigFU9vqHzYiE8UmvKecakEJjdnWj3jj499lnFckfCI=
 golang.org/x/crypto v0.0.0-20200602180216-279210d13fed/go.mod h1:LzIPMQfyMNhhGPhUkYOs5KpL4U8rLKemX1yGLhDgUto=
 golang.org/x/crypto v0.0.0-20210322153248-0c34fe9e7dc2/go.mod h1:T9bdIzuCu7OtxOm1hfPfRQxPLYneinmdGuTeoZ9dtd4=
-golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=
-golang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
+golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
+golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
 golang.org/x/exp v0.0.0-20261124000051-d6646c509b6d h1:GxW3ezPxBJFxB7GVPlqeQ6mi67zWQC5dFSzidYXJrV8=
 golang.org/x/exp v0.0.0-20261124000051-d6646c509b6d/go.mod h1:xeYMf2GfgE/gQmBtvdPsBN608YETsXuvoiEhaOxGg/w=
 golang.org/x/lint v0.0.0-20200302205851-738671d3881b/go.mod h1:3xt1FjdF8hUf6vQPIChWIBhFzV8gjjsPE/fR3IyQdNY=
