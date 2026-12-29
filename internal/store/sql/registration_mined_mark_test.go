@@ -455,6 +455,51 @@ func TestRegistrationStore_MinedMark_ReWatchReArms(t *testing.T) {
 	}
 }
 
+// TestRegistrationStore_NewURLOnExpiringRowKeepsTTL: the URL probe also runs
+// on an expiring row without a mark (its TTL set by UpdateTTL), so a URL
+// already on it re-arms it; a new URL is stored and leaves the TTL alone.
+// With and without the cap.
+func TestRegistrationStore_NewURLOnExpiringRowKeepsTTL(t *testing.T) {
+	for _, maxCallbacks := range []int{0, 5} {
+		t.Run(fmt.Sprintf("cap=%d", maxCallbacks), func(t *testing.T) {
+			db, d := newTestDB(t)
+			s := newRegistrationStore(db, d, maxCallbacks)
+			if err := s.Add("tx1", "http://cb1", ""); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			if err := s.UpdateTTL("tx1", time.Hour); err != nil {
+				t.Fatalf("UpdateTTL: %v", err)
+			}
+			var before string
+			if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = 'tx1'").Scan(&before); err != nil {
+				t.Fatalf("read expires_at: %v", err)
+			}
+			if mined, err := s.AddServingLate("tx1", "http://cb2", "tok2", nil); err != nil || mined {
+				t.Fatalf("new URL = mined %v, err %v; want false, nil", mined, err)
+			}
+			var after sql.NullString
+			if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = 'tx1'").Scan(&after); err != nil {
+				t.Fatalf("re-read expires_at: %v", err)
+			}
+			if !after.Valid || after.String != before {
+				t.Errorf("a new URL must leave the TTL alone: %q -> %v", before, after)
+			}
+			if err := s.Add("tx1", "http://cb2", "tok2b"); err != nil {
+				t.Fatalf("re-watch: %v", err)
+			}
+			if err := db.QueryRowContext(context.Background(), "SELECT expires_at FROM registrations WHERE txid = 'tx1'").Scan(&after); err != nil {
+				t.Fatalf("re-read expires_at: %v", err)
+			}
+			if after.Valid {
+				t.Errorf("a re-watch must re-arm the row, expires_at=%v", after)
+			}
+			if entries, err := s.Get("tx1"); err != nil || !slices.Contains(entries, storepkg.CallbackEntry{URL: "http://cb2", Token: "tok2b"}) || len(entries) != 2 {
+				t.Errorf("Get = %+v, %v; want cb1 and cb2 with the refreshed token", entries, err)
+			}
+		})
+	}
+}
+
 // TestRegistrationStore_ServedLateKeepsTTLWhenURLStoredMeanwhile: a late
 // registration whose URL a concurrent identical /watch stores while the mark
 // is being served is still the late registration — it keeps the post-mine
